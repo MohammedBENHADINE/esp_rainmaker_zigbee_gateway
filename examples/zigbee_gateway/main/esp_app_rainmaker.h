@@ -33,6 +33,24 @@ esp_err_t esp_app_rainmaker_update_humidity(uint16_t short_address,
                                              uint8_t  endpoint,
                                              float    percent);
 
+/* Send a Tuya DP command to a device via 0xEF00 cluster.
+ * For sleepy devices the command is queued and sent on next wake. */
+esp_err_t esp_app_rainmaker_send_tuya_dp(uint16_t short_address, uint8_t endpoint,
+                                          uint8_t dp_id, uint8_t dp_type,
+                                          const uint8_t *value, uint16_t value_len);
+
+/* Flush all pending DP commands for a device — call when any frame is
+ * received from the device (it is awake at that moment). */
+esp_err_t esp_app_rainmaker_flush_pending_dps(uint16_t short_address, uint8_t endpoint);
+
+/* Update sensitivity param in RainMaker (0=low,1=medium,2=high) */
+esp_err_t esp_app_rainmaker_update_sensitivity(uint16_t short_address, uint8_t endpoint,
+                                                uint8_t value);
+
+/* Update keep_time param in RainMaker (0=10s,1=30s,2=60s,3=120s) */
+esp_err_t esp_app_rainmaker_update_keeptime(uint16_t short_address, uint8_t endpoint,
+                                             uint8_t value);
+
 /* Remove a device from RainMaker and NVS (used for reclassification) */
 esp_err_t esp_app_rainmaker_remove_device(uint16_t short_address, uint8_t endpoint);
 

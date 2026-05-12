@@ -37,10 +37,20 @@ typedef struct device_params_s {
     uint16_t short_addr;
 } device_params_t;
 
+/* Pending Tuya DP command — queued until device wakes up */
+typedef struct tuya_pending_dp_s {
+    uint8_t  dp_id;
+    uint8_t  dp_type;
+    uint8_t  value[8];    /* max DP value size needed */
+    uint8_t  value_len;
+    struct tuya_pending_dp_s *next;
+} tuya_pending_dp_t;
+
 typedef struct esp_rainmaker_gateway_end_device_list_s {
     esp_rmaker_device_t              *device;
-    uint16_t                          device_type;   /* widened to uint16_t for custom types */
+    uint16_t                          device_type;
     device_params_t                   zigbee_info;
     bool                              attribute_value;
+    tuya_pending_dp_t                *pending_dps;  /* queue of DPs to send on next wake */
     struct esp_rainmaker_gateway_end_device_list_s *next;
 } esp_rainmaker_gateway_joining_device_list_t;

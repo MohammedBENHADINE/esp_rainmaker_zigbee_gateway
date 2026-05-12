@@ -50,6 +50,8 @@
 #define PARAM_HUMIDITY       "Humidity"
 #define PARAM_ILLUMINANCE    "Illuminance"
 #define PARAM_BATTERY        "Battery"
+#define PARAM_SENSITIVITY    "Sensitivity"
+#define PARAM_KEEP_TIME      "Keep Time"
 #define PARAM_DELETE         "Delete device"
 
 static const char *TAG = "esp_app_rainmaker";
@@ -284,6 +286,32 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         return ESP_OK;
     }
 
+    if (strcmp(param_name, PARAM_SENSITIVITY) == 0 ||
+        strcmp(param_name, PARAM_KEEP_TIME)   == 0) {
+        uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
+        uint16_t short_addr = (uint16_t)(private_data >> 16);
+        uint8_t  endpoint   = (uint8_t)(private_data);
+        uint8_t  dp_id      = (strcmp(param_name, PARAM_SENSITIVITY) == 0) ? 9 : 10;
+        uint8_t  dp_val     = 0;
+
+        if (strcmp(param_name, PARAM_SENSITIVITY) == 0) {
+            if      (strcmp(val.val.s, "Low")    == 0) dp_val = 0;
+            else if (strcmp(val.val.s, "Medium") == 0) dp_val = 1;
+            else if (strcmp(val.val.s, "High")   == 0) dp_val = 2;
+            else { ESP_LOGW(TAG, "Unknown sensitivity: %s", val.val.s); return ESP_OK; }
+        } else {
+            if      (strcmp(val.val.s, "30s")  == 0) dp_val = 1;
+            else if (strcmp(val.val.s, "60s")  == 0) dp_val = 2;
+            else if (strcmp(val.val.s, "120s") == 0) dp_val = 3;
+            else { ESP_LOGW(TAG, "Unknown keep time: %s", val.val.s); return ESP_OK; }
+        }
+
+        esp_app_rainmaker_send_tuya_dp(short_addr, endpoint, dp_id,
+                                       0x04 /* ENUM */, &dp_val, 1);
+        esp_rmaker_param_update_and_report(param, val);
+        return ESP_OK;
+    }
+
     if (strcmp(param_name, PARAM_DELETE) == 0) {
         /* Trigger sends true then false — only act on true */
         if (!val.val.b) return ESP_OK;
@@ -476,6 +504,22 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 PARAM_ILLUMINANCE, NULL,
                 esp_rmaker_int(0), PROP_FLAG_READ);
             esp_rmaker_device_add_param(device, pi);
+            /* Sensitivity: selectable list — writable */
+            esp_rmaker_param_t *ps = esp_rmaker_param_create(
+                PARAM_SENSITIVITY, NULL,
+                esp_rmaker_str("Medium"), PROP_FLAG_READ | PROP_FLAG_WRITE);
+            static const char *sens_list[] = {"Low", "Medium", "High"};
+            esp_rmaker_param_add_valid_str_list(ps, sens_list, 3);
+            esp_rmaker_param_add_ui_type(ps, ESP_RMAKER_UI_DROPDOWN);
+            esp_rmaker_device_add_param(device, ps);
+            /* Keep time: selectable list — writable (30s/60s/120s only for ZM-35H-Q) */
+            esp_rmaker_param_t *pk = esp_rmaker_param_create(
+                PARAM_KEEP_TIME, NULL,
+                esp_rmaker_str("30s"), PROP_FLAG_READ | PROP_FLAG_WRITE);
+            static const char *time_list[] = {"30s", "60s", "120s"};
+            esp_rmaker_param_add_valid_str_list(pk, time_list, 3);
+            esp_rmaker_param_add_ui_type(pk, ESP_RMAKER_UI_DROPDOWN);
+            esp_rmaker_device_add_param(device, pk);
         }
         break;
 
@@ -524,6 +568,7 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
     node->device          = device;
     node->device_type     = device_type;
     node->attribute_value = false;
+    node->pending_dps     = NULL;  /* no pending commands yet */
     node->zigbee_info.endpoint   = endpoint;
     node->zigbee_info.short_addr = short_address;
     node->next            = end_device_list;
@@ -649,6 +694,152 @@ esp_err_t esp_app_rainmaker_update_battery(uint16_t short_address, uint8_t endpo
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_BATTERY);
     if (!p) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_update_and_report(p, esp_rmaker_int(percent));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_sensitivity(uint16_t short_address, uint8_t endpoint, uint8_t value)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_SENSITIVITY);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    static const char *sens_str[] = {"Low", "Medium", "High"};
+    const char *str = (value <= 2) ? sens_str[value] : "Medium";
+    esp_rmaker_param_update_and_report(p, esp_rmaker_str(str));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_keeptime(uint16_t short_address, uint8_t endpoint, uint8_t value)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_KEEP_TIME);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    static const char *time_str[] = {"10s", "30s", "60s", "120s"};
+    const char *str = (value <= 3) ? time_str[value] : "30s";
+    esp_rmaker_param_update_and_report(p, esp_rmaker_str(str));
+    return ESP_OK;
+}
+
+/* -----------------------------------------------------------------------
+ * Tuya DP command queue — enqueue on write, flush on next device wake
+ * --------------------------------------------------------------------- */
+
+/* Internal: actually transmit one DP frame to the device */
+static esp_err_t tuya_dp_transmit(uint16_t short_address, uint8_t endpoint,
+                                   uint8_t dp_id, uint8_t dp_type,
+                                   const uint8_t *value, uint8_t value_len)
+{
+    uint16_t frame_len = 2 + 1 + 1 + 2 + value_len;
+    uint8_t *frame = malloc(frame_len);
+    if (!frame) return ESP_ERR_NO_MEM;
+
+    static uint16_t seq = 0;
+    frame[0] = (seq >> 8) & 0xFF;
+    frame[1] =  seq       & 0xFF;
+    seq++;
+    frame[2] = dp_id;
+    frame[3] = dp_type;
+    frame[4] = (value_len >> 8) & 0xFF;
+    frame[5] =  value_len       & 0xFF;
+    memcpy(&frame[6], value, value_len);
+
+    esp_zb_zcl_custom_cluster_cmd_req_t cmd = {0};
+    cmd.zcl_basic_cmd.dst_addr_u.addr_short = short_address;
+    cmd.zcl_basic_cmd.dst_endpoint          = endpoint;
+    cmd.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    cmd.address_mode     = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    cmd.profile_id       = ESP_ZB_AF_HA_PROFILE_ID;
+    cmd.cluster_id       = 0xEF00;
+    cmd.custom_cmd_id    = 0x00;
+    cmd.dis_default_resp = true;
+    cmd.direction        = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV;
+    cmd.data.type        = ESP_ZB_ZCL_ATTR_TYPE_OCTET_STRING;
+    cmd.data.size        = frame_len;
+    cmd.data.value       = frame;
+
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_zb_zcl_custom_cluster_cmd_req(&cmd);
+    esp_zb_lock_release();
+
+    free(frame);
+    return ESP_OK;
+}
+
+
+/* Public: enqueue a DP — it will be sent on next wake of the device.
+ * If the device is always-on (rx_on_when_idle), send immediately instead. */
+esp_err_t esp_app_rainmaker_send_tuya_dp(uint16_t short_address, uint8_t endpoint,
+                                          uint8_t dp_id, uint8_t dp_type,
+                                          const uint8_t *value, uint16_t value_len)
+{
+    if (value_len > 8) {
+        ESP_LOGE(TAG, "Tuya DP value too large (%d)", value_len);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) {
+        ESP_LOGW(TAG, "[0x%04X EP%d] send_tuya_dp: device not in list — command dropped", short_address, endpoint);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    /* Replace any existing pending command for the same dp_id — last write wins */
+    tuya_pending_dp_t *existing = node->pending_dps;
+    while (existing) {
+        if (existing->dp_id == dp_id) {
+            existing->dp_type  = dp_type;
+            existing->value_len = (uint8_t)value_len;
+            memcpy(existing->value, value, value_len);
+            ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP%d queued (updated existing)",
+                     short_address, endpoint, dp_id);
+            return ESP_OK;
+        }
+        existing = existing->next;
+    }
+
+    /* New entry */
+    tuya_pending_dp_t *pending = malloc(sizeof(tuya_pending_dp_t));
+    if (!pending) return ESP_ERR_NO_MEM;
+    pending->dp_id     = dp_id;
+    pending->dp_type   = dp_type;
+    pending->value_len = (uint8_t)value_len;
+    memcpy(pending->value, value, value_len);
+    pending->next      = node->pending_dps;
+    node->pending_dps  = pending;
+
+    ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP%d queued (will send on next wake)",
+             short_address, endpoint, dp_id);
+    return ESP_OK;
+}
+
+/* Public: flush all pending DPs for a device — call when any frame is
+ * received from the device (it is awake at that moment). */
+esp_err_t esp_app_rainmaker_flush_pending_dps(uint16_t short_address, uint8_t endpoint)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) {
+        ESP_LOGD(TAG, "[0x%04X EP%d] flush: device not in list — queue skipped", short_address, endpoint);
+        return ESP_OK;
+    }
+    if (!node->pending_dps) return ESP_OK;
+
+    ESP_LOGI(TAG, "[0x%04X EP%d] Device awake — flushing pending DP commands",
+             short_address, endpoint);
+
+    tuya_pending_dp_t *cmd = node->pending_dps;
+    node->pending_dps = NULL;  /* detach list before sending */
+
+    while (cmd) {
+        tuya_pending_dp_t *next = cmd->next;
+        ESP_LOGI(TAG, "[0x%04X EP%d] Sending queued Tuya DP%d",
+                 short_address, endpoint, cmd->dp_id);
+        tuya_dp_transmit(short_address, endpoint,
+                         cmd->dp_id, cmd->dp_type,
+                         cmd->value, cmd->value_len);
+        free(cmd);
+        cmd = next;
+    }
     return ESP_OK;
 }
 

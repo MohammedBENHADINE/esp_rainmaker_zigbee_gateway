@@ -114,10 +114,12 @@ static esp_err_t zb_ias_zone_status_change_handler(const esp_zb_zcl_ias_zone_sta
     ESP_RETURN_ON_FALSE(message->info.status == ESP_ZB_ZCL_STATUS_SUCCESS,
                         ESP_ERR_INVALID_ARG, TAG, "Received message: error status(%d)", message->info.status);
     ESP_LOGI(TAG, "Received IAS zone status: 0x%x, zone id: 0x%x", message->zone_status, message->zone_id);
+    uint16_t src_addr = message->info.src_address.u.short_addr;
+    uint8_t  src_ep   = message->info.src_endpoint;
+    /* Device is awake — flush any pending commands first */
+    esp_app_rainmaker_flush_pending_dps(src_addr, src_ep);
     /* bit 0 of zone_status = alarm1 (motion or open) */
-    esp_app_rainmaker_update_ias_param(message->info.src_address.u.short_addr,
-                                       message->info.src_endpoint,
-                                       (message->zone_status & 0x1));
+    esp_app_rainmaker_update_ias_param(src_addr, src_ep, (message->zone_status & 0x1));
     return ESP_OK;
 }
 
@@ -171,6 +173,8 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
     uint8_t  src_ep    = message->src_endpoint;
     uint16_t cluster   = message->cluster;
     uint16_t attr_id   = message->attribute.id;
+    /* Device is awake — flush any pending commands */
+    esp_app_rainmaker_flush_pending_dps(src_addr, src_ep);
     void    *val       = message->attribute.data.value;
 
     if (!val) return ESP_OK;
@@ -382,6 +386,129 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
 }
 
 
+/* -----------------------------------------------------------------------
+ * Tuya 0xEF00 MCU Data Point handler
+ *
+ * Frame format (after the ZCL header, starting at message->data.value):
+ *   [2 bytes seq] [DP_ID 1B] [DP_TYPE 1B] [DP_LEN 2B big-endian] [DP_VALUE DP_LEN bytes]
+ *   Multiple DPs can be packed in one frame.
+ *
+ * DP types:
+ *   0x01 BOOL    — 1 byte  (0 or 1)
+ *   0x02 VALUE   — 4 bytes (int32 big-endian)
+ *   0x03 STRING  — variable
+ *   0x04 ENUM    — 1 byte
+ *   0x05 BITMAP  — variable
+ *
+ * PIR+LUX sensor DPs:
+ *   DP1  (BOOL)  — motion
+ *   DP4  (VALUE) — battery %  (0-100)
+ *   DP9  (ENUM)  — sensitivity  (0=low,1=medium,2=high)
+ *   DP10 (ENUM)  — keep_time   (0=10s,1=30s,2=60s,3=120s)
+ *   DP12 (VALUE) — illuminance (raw lux, no log10 needed)
+ * ----------------------------------------------------------------------- */
+
+#define TUYA_DP_TYPE_BOOL    0x01
+#define TUYA_DP_TYPE_VALUE   0x02
+#define TUYA_DP_TYPE_STRING  0x03
+#define TUYA_DP_TYPE_ENUM    0x04
+#define TUYA_DP_TYPE_BITMAP  0x05
+
+static esp_err_t tuya_dp_handler(const esp_zb_zcl_custom_cluster_command_message_t *message)
+{
+    if (!message || !message->data.value || message->data.size < 2) return ESP_OK;
+
+    uint16_t src_addr = message->info.src_address.u.short_addr;
+    uint8_t  src_ep   = message->info.src_endpoint;
+
+    /* Device is awake — flush any pending commands before processing */
+    esp_app_rainmaker_flush_pending_dps(src_addr, src_ep);
+
+    const uint8_t *buf  = (const uint8_t *)message->data.value;
+    uint16_t       size = message->data.size;
+
+    /* Skip 2-byte sequence number */
+    if (size < 2) return ESP_OK;
+    uint16_t offset = 2;
+
+    while (offset + 4 <= size) {
+        uint8_t  dp_id   = buf[offset];
+        uint8_t  dp_type = buf[offset + 1];
+        uint16_t dp_len  = ((uint16_t)buf[offset + 2] << 8) | buf[offset + 3];
+        offset += 4;
+
+        if (offset + dp_len > size) {
+            ESP_LOGW(TAG, "[0x%04X EP%d] Tuya DP truncated at dp_id=%d", src_addr, src_ep, dp_id);
+            break;
+        }
+
+        const uint8_t *dp_val = &buf[offset];
+        offset += dp_len;
+
+        /* Read big-endian uint32 helper */
+        uint32_t val32 = 0;
+        if (dp_len >= 4) {
+            val32 = ((uint32_t)dp_val[0] << 24) | ((uint32_t)dp_val[1] << 16) |
+                    ((uint32_t)dp_val[2] << 8)  |  (uint32_t)dp_val[3];
+        } else if (dp_len >= 1) {
+            val32 = dp_val[0];
+        }
+
+        ESP_LOGD(TAG, "[0x%04X EP%d] Tuya DP%d type=0x%02X len=%d val=%lu",
+                 src_addr, src_ep, dp_id, dp_type, dp_len, (unsigned long)val32);
+
+        switch (dp_id) {
+        case 1:  /* Motion — BOOL */
+            if (dp_type == TUYA_DP_TYPE_BOOL) {
+                bool motion = (dp_val[0] != 0);
+                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP1 Motion: %s", src_addr, src_ep, motion ? "true" : "false");
+                esp_app_rainmaker_update_ias_param(src_addr, src_ep, motion);
+            }
+            break;
+
+        case 4:  /* Battery % — VALUE (0-100) */
+            if (dp_type == TUYA_DP_TYPE_VALUE) {
+                uint8_t pct = (val32 > 100) ? 100 : (uint8_t)val32;
+                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP4 Battery: %d%%", src_addr, src_ep, pct);
+                esp_app_rainmaker_update_battery(src_addr, src_ep, pct);
+            }
+            break;
+
+        case 12: /* Illuminance — VALUE (raw lux, direct) */
+            if (dp_type == TUYA_DP_TYPE_VALUE) {
+                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP12 Illuminance: %lu lux", src_addr, src_ep, (unsigned long)val32);
+                esp_app_rainmaker_update_illuminance(src_addr, src_ep, (uint16_t)(val32 > 65535 ? 65535 : val32));
+            }
+            break;
+
+        case 9:  /* Sensitivity — ENUM (0=low,1=medium,2=high) */
+            if (dp_type == TUYA_DP_TYPE_ENUM) {
+                static const char *sens[] = {"low", "medium", "high"};
+                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP9 Sensitivity: %s (%d)",
+                         src_addr, src_ep, (dp_val[0] <= 2) ? sens[dp_val[0]] : "?", dp_val[0]);
+                esp_app_rainmaker_update_sensitivity(src_addr, src_ep, dp_val[0]);
+            }
+            break;
+
+        case 10: /* Keep time — ENUM (0=10s,1=30s,2=60s,3=120s) */
+            if (dp_type == TUYA_DP_TYPE_ENUM) {
+                static const uint16_t times[] = {10, 30, 60, 120};
+                uint16_t t = (dp_val[0] <= 3) ? times[dp_val[0]] : 0;
+                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP10 Keep time: %ds (%d)",
+                         src_addr, src_ep, t, dp_val[0]);
+                esp_app_rainmaker_update_keeptime(src_addr, src_ep, dp_val[0]);
+            }
+            break;
+
+        default:
+            ESP_LOGD(TAG, "[0x%04X EP%d] Tuya DP%d unhandled (type=0x%02X len=%d)",
+                     src_addr, src_ep, dp_id, dp_type, dp_len);
+            break;
+        }
+    }
+    return ESP_OK;
+}
+
 static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const void *message)
 {
     esp_err_t ret = ESP_OK;
@@ -401,6 +528,10 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
     case ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID:
         ret = zb_read_attr_resp_handler(
                   (esp_zb_zcl_cmd_read_attr_resp_message_t *)message);
+        break;
+    case ESP_ZB_CORE_CMD_CUSTOM_CLUSTER_REQ_CB_ID:
+        ret = tuya_dp_handler(
+                  (esp_zb_zcl_custom_cluster_command_message_t *)message);
         break;
     default:
         ESP_LOGD(TAG, "Unhandled ZB callback 0x%x", callback_id);
@@ -575,6 +706,11 @@ static void esp_zb_task(void *pvParameters)
     esp_zb_cluster_list_add_basic_cluster(esp_zb_cluster_list, esp_zb_basic_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_identify_cluster(esp_zb_cluster_list, esp_zb_identify_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_time_cluster(esp_zb_cluster_list, esp_zb_time_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    /* Register Tuya 0xEF00 as a custom CLIENT cluster so the stack delivers
+     * incoming Tuya MCU DP frames to our action handler instead of logging
+     * "cannot find custom client cluster" errors. */
+    esp_zb_attribute_list_t *tuya_cluster = esp_zb_zcl_attr_list_create(0xEF00);
+    esp_zb_cluster_list_add_custom_cluster(esp_zb_cluster_list, tuya_cluster, ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
     esp_zb_ep_list_t *esp_zb_ep_list = esp_zb_ep_list_create();
     esp_zb_endpoint_config_t endpoint_config = {
         .endpoint       = ESP_GW_ENDPOINT,
