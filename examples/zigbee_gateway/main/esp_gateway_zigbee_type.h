@@ -13,22 +13,34 @@
 
 #define ZB_IC_KEY_SIZE  16
 
-typedef struct esp_zigbee_ic_mac_address_s{
-    uint8_t ic[ZB_IC_KEY_SIZE + 2];                 /* +2 for CRC16 */
-    esp_zb_ieee_addr_t addr;                /* 64 bit MAC address */
+/* Custom device type sentinels (beyond the standard ESP_ZB_HA_* IDs) */
+#define ZB_DEVICE_TYPE_PIR_LUX       0x0A01   /* PIR motion + illuminance */
+#define ZB_DEVICE_TYPE_TEMP_HUMIDITY 0x0A02   /* Temperature (+ humidity) */
+#define ZB_DEVICE_TYPE_WATER_LEAK    0x0A03   /* IAS Zone type: water/flood */
+#define ZB_DEVICE_TYPE_MOTION        0x0A04   /* IAS Zone type: motion only */
+#define ZB_DEVICE_TYPE_FIRE          0x0A05   /* IAS Zone type: fire/smoke */
+
+/* IAS Zone Type attribute values (cluster 0x0500, attr 0x0001) */
+#define ZB_IAS_ZONE_TYPE_MOTION      0x000D
+#define ZB_IAS_ZONE_TYPE_CONTACT     0x0115   /* door/window */
+#define ZB_IAS_ZONE_TYPE_FIRE        0x0028
+#define ZB_IAS_ZONE_TYPE_WATER       0x002A
+
+typedef struct esp_zigbee_ic_mac_address_s {
+    uint8_t ic[ZB_IC_KEY_SIZE + 2];
+    esp_zb_ieee_addr_t addr;
 } esp_zigbee_ic_mac_address_t;
 
-/* define a single remote device struct for managing */
 typedef struct device_params_s {
     esp_zb_ieee_addr_t ieee_addr;
     uint8_t  endpoint;
     uint16_t short_addr;
 } device_params_t;
 
-typedef struct esp_rainmaker_gateway_end_device_list_s{
-   esp_rmaker_device_t *device;
-   esp_zb_ha_standard_devices_t device_type;
-   device_params_t zigbee_info;
-   bool attribute_value;
-   struct esp_rainmaker_gateway_end_device_list_s *next;
+typedef struct esp_rainmaker_gateway_end_device_list_s {
+    esp_rmaker_device_t              *device;
+    uint16_t                          device_type;   /* widened to uint16_t for custom types */
+    device_params_t                   zigbee_info;
+    bool                              attribute_value;
+    struct esp_rainmaker_gateway_end_device_list_s *next;
 } esp_rainmaker_gateway_joining_device_list_t;
