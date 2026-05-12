@@ -684,6 +684,29 @@ esp_err_t esp_app_rainmaker_update_ias_param(uint16_t short_address, uint8_t end
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, param_name);
     if (!p) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_update_and_report(p, esp_rmaker_bool(value));
+
+    /* Raise alert on alarm events only (value=true) */
+    if (value) {
+        const char *dev_name = esp_rmaker_device_get_name(node->device);
+        char alert[80];
+        switch (node->device_type) {
+        case ZB_DEVICE_TYPE_WATER_LEAK:
+            snprintf(alert, sizeof(alert), "💧 Water leak detected! (%s)", dev_name);
+            esp_rmaker_raise_alert(alert);
+            break;
+        case ZB_DEVICE_TYPE_PIR_LUX:
+        case ZB_DEVICE_TYPE_MOTION:
+            snprintf(alert, sizeof(alert), "🚶 Motion detected! (%s)", dev_name);
+            esp_rmaker_raise_alert(alert);
+            break;
+        case ESP_ZB_HA_IAS_ZONE_ID:
+        default:
+            snprintf(alert, sizeof(alert), "🚪 Door opened! (%s)", dev_name);
+            esp_rmaker_raise_alert(alert);
+            break;
+        }
+    }
+
     return ESP_OK;
 }
 
@@ -765,7 +788,6 @@ static esp_err_t tuya_dp_transmit(uint16_t short_address, uint8_t endpoint,
     free(frame);
     return ESP_OK;
 }
-
 
 /* Public: enqueue a DP — it will be sent on next wake of the device.
  * If the device is always-on (rx_on_when_idle), send immediately instead. */
@@ -850,6 +872,13 @@ esp_err_t esp_app_rainmaker_update_temperature(uint16_t short_address, uint8_t e
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_TEMPERATURE);
     if (!p) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_update_and_report(p, esp_rmaker_float(celsius));
+    /* Alert when temperature exceeds 35°C */
+    if (celsius > 35.0f) {
+        char alert[80];
+        snprintf(alert, sizeof(alert), "🌡️ High temperature: %.1f°C (%s)",
+                 celsius, esp_rmaker_device_get_name(node->device));
+        esp_rmaker_raise_alert(alert);
+    }
     return ESP_OK;
 }
 
@@ -860,6 +889,13 @@ esp_err_t esp_app_rainmaker_update_humidity(uint16_t short_address, uint8_t endp
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_HUMIDITY);
     if (!p) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_update_and_report(p, esp_rmaker_float(percent));
+    /* Alert when humidity exceeds 70% */
+    if (percent > 70.0f) {
+        char alert[80];
+        snprintf(alert, sizeof(alert), "💧 High humidity: %.1f%% (%s)",
+                 percent, esp_rmaker_device_get_name(node->device));
+        esp_rmaker_raise_alert(alert);
+    }
     return ESP_OK;
 }
 
