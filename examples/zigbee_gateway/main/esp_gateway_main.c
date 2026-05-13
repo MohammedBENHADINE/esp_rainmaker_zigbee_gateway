@@ -214,6 +214,35 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
         ESP_LOGI(TAG, "[0x%04X EP%d] Battery: %d%%", src_addr, src_ep, percent);
         esp_app_rainmaker_update_battery(src_addr, src_ep, percent);
     }
+    else if (cluster == 0x0006 &&  /* On/Off */
+             attr_id == ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID) {
+        bool state = *(uint8_t *)val != 0;
+        ESP_LOGI(TAG, "[0x%04X EP%d] On/Off: %s", src_addr, src_ep, state ? "ON" : "OFF");
+        esp_app_rainmaker_update_onoff(src_addr, src_ep, state);
+    }
+    else if (cluster == 0x0B04) {  /* Electrical Measurement */
+        uint16_t v_mul, v_div, i_mul, i_div, p_mul, p_div;
+        if (!esp_app_rainmaker_get_elec_scaling(src_addr, src_ep,
+                &v_mul, &v_div, &i_mul, &i_div, &p_mul, &p_div)) {
+            v_mul=1; v_div=1; i_mul=1; i_div=1000; p_mul=1; p_div=1;
+        }
+        if (attr_id == 0x050B) {
+            int16_t raw = *(int16_t *)val;
+            float watts = (float)raw * p_mul / p_div;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Active Power: %.1f W", src_addr, src_ep, watts);
+            esp_app_rainmaker_update_power(src_addr, src_ep, watts);
+        } else if (attr_id == 0x0508) {
+            uint16_t raw = *(uint16_t *)val;
+            float amps = (float)raw * i_mul / i_div;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Current: %.3f A", src_addr, src_ep, amps);
+            esp_app_rainmaker_update_current(src_addr, src_ep, amps);
+        } else if (attr_id == 0x0505) {
+            uint16_t raw = *(uint16_t *)val;
+            float volts = (float)raw * v_mul / v_div;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Voltage: %.1f V", src_addr, src_ep, volts);
+            esp_app_rainmaker_update_voltage(src_addr, src_ep, volts);
+        }
+    }
     else {
         ESP_LOGD(TAG, "[0x%04X EP%d] Attr report cluster=0x%04X attr=0x%04X (unhandled)",
                  src_addr, src_ep, cluster, attr_id);
@@ -225,17 +254,104 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
  * simple_desc_cb — identify device by cluster list, register in RainMaker
  * --------------------------------------------------------------------- */
 
-static void simple_desc_cb(esp_zb_zdp_status_t zdo_status, esp_zb_af_simple_desc_1_1_t *simple_desc, void *user_ctx)
+/* Forward declarations */
+static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
+                            esp_zb_af_simple_desc_1_1_t *simple_desc,
+                            void *user_ctx);
+static void simple_desc_retry_cb(uint8_t unused);
+
+/* -----------------------------------------------------------------------
+ * active_ep_cb — called after active endpoints request.
+ * Fires simple_desc_req on each discovered endpoint.
+ * Handles devices that don't use EP1 (smart plugs, multi-channel devices).
+ * --------------------------------------------------------------------- */
+
+static void active_ep_cb(esp_zb_zdp_status_t zdo_status,
+                          uint8_t ep_count, uint8_t *ep_id_list,
+                          void *user_ctx)
+{
+    device_params_t *device = (device_params_t *)user_ctx;
+
+    if (zdo_status != ESP_ZB_ZDP_STATUS_SUCCESS || ep_count == 0) {
+        ESP_LOGW(TAG, "[0x%04X] Active EP request failed (status=%d) — falling back to EP1",
+                 device->short_addr, zdo_status);
+        /* Fallback: try EP1 directly */
+        device->endpoint = 1;
+        esp_zb_zdo_simple_desc_req_param_t req = {
+            .addr_of_interest = device->short_addr,
+            .endpoint         = 1,
+        };
+        esp_zb_zdo_simple_desc_req(&req, simple_desc_cb, (void *)device);
+        return;
+    }
+
+    ESP_LOGI(TAG, "[0x%04X] Active endpoints (%d):", device->short_addr, ep_count);
+    for (uint8_t i = 0; i < ep_count; i++)
+        ESP_LOGI(TAG, "[0x%04X]   EP%d", device->short_addr, ep_id_list[i]);
+
+    /* Query simple descriptor on the first endpoint.
+     * For multi-endpoint devices (e.g. dual sockets), only EP1/EP2 is typical.
+     * We use the first reported endpoint as the primary. */
+    device->endpoint = ep_id_list[0];
+    esp_zb_zdo_simple_desc_req_param_t req = {
+        .addr_of_interest = device->short_addr,
+        .endpoint         = ep_id_list[0],
+    };
+    esp_zb_zdo_simple_desc_req(&req, simple_desc_cb, (void *)device);
+}
+
+/* Static slot for retry — only one device retrying at a time */
+static device_params_t s_retry_device = {0};
+
+static void simple_desc_retry_cb(uint8_t unused)
+{
+    ESP_LOGI(TAG, "[0x%04X EP%d] Retrying simple desc request",
+             s_retry_device.short_addr, s_retry_device.endpoint);
+    device_params_t *device = malloc(sizeof(device_params_t));
+    if (!device) return;
+    *device = s_retry_device;
+    esp_zb_zdo_simple_desc_req_param_t req = {
+        .addr_of_interest = device->short_addr,
+        .endpoint         = device->endpoint,
+    };
+    esp_zb_zdo_simple_desc_req(&req, simple_desc_cb, (void *)device);
+}
+
+static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
+                            esp_zb_af_simple_desc_1_1_t *simple_desc,
+                            void *user_ctx)
 {
     device_params_t *device = (device_params_t *)user_ctx;
     uint16_t short_addr = device->short_addr;
     uint8_t  endpoint   = device->endpoint;
-    free(device);
 
     if (zdo_status != ESP_ZB_ZDP_STATUS_SUCCESS) {
         ESP_LOGW(TAG, "[0x%04X EP%d] Simple desc failed (status=%d)", short_addr, endpoint, zdo_status);
+        if (zdo_status == 133 && device->retry_count < 3) {
+            /* Status 133 = NOT_SUPPORTED — device not ready yet.
+             * Retry after 2 seconds — device needs time to settle after joining. */
+            device->retry_count++;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Retrying simple desc in 2s (attempt %d/3)",
+                     short_addr, endpoint, device->retry_count);
+            esp_zb_scheduler_alarm((esp_zb_callback_t)simple_desc_retry_cb,
+                                   0, 2000);
+            /* Store device params for retry — use static slot */
+            s_retry_device = *device;
+            free(device);
+            return;
+        }
+        /* All retries exhausted or non-retryable status.
+         * Fallback: register as On/Off device — covers most smart plugs
+         * that don't support Simple Descriptor but do support On/Off cluster. */
+        ESP_LOGW(TAG, "[0x%04X EP%d] Simple desc permanently failed — registering as On/Off fallback",
+                 short_addr, endpoint);
+        esp_app_rainmaker_add_joining_device(ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID,
+                                             short_addr, endpoint);
+        esp_app_rainmaker_start_plug_polling(short_addr, endpoint);
+        free(device);
         return;
     }
+    free(device);
 
     /* Log full cluster profile */
     ESP_LOGI(TAG, "[DISC 0x%04X EP%d] Device type : 0x%04X", short_addr, endpoint, simple_desc->app_device_id);
@@ -281,6 +397,20 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status, esp_zb_af_simple_desc
 
     case ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID:
         esp_app_rainmaker_add_joining_device(ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID, short_addr, endpoint);
+        /* Read AC scaling factors from device before starting polling */
+        {
+            static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
+            esp_zb_zcl_read_attr_cmd_t scale_req = {0};
+            scale_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+            scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+            scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+            scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            scale_req.clusterID    = 0x0B04;
+            scale_req.attr_number  = 6;
+            scale_req.attr_field   = scale_attrs;
+            esp_zb_zcl_read_attr_cmd_req(&scale_req);
+        }
+        esp_app_rainmaker_start_plug_polling(short_addr, endpoint);
         break;
 
     case ESP_ZB_HA_IAS_ZONE_ID:
@@ -347,8 +477,52 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
     while (var) {
         if (!var->attribute.data.value) { var = var->next; continue; }
 
+        /* On/Off state read-back (cluster 0x0006, attr 0x0000) */
+        if (cluster == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF &&
+            var->attribute.id == ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID) {
+            bool state = *(uint8_t *)var->attribute.data.value != 0;
+            ESP_LOGI(TAG, "[0x%04X EP%d] On/Off confirmed: %s", src_addr, src_ep, state ? "ON" : "OFF");
+            esp_app_rainmaker_update_onoff(src_addr, src_ep, state);
+        }
+
+        /* Electrical measurement read responses (cluster 0x0B04) */
+        /* Electrical measurement read responses (cluster 0x0B04) */
+        else if (cluster == 0x0B04) {
+            /* Scaling factor attributes */
+            if (var->attribute.id >= 0x0600 && var->attribute.id <= 0x0605 &&
+                var->attribute.data.value) {
+                uint16_t val = *(uint16_t *)var->attribute.data.value;
+                esp_app_rainmaker_update_elec_scaling(src_addr, src_ep, var->attribute.id, val);
+            }
+            /* Measurement attributes — apply stored scaling */
+            else if (var->attribute.data.value) {
+                uint16_t v_mul, v_div, i_mul, i_div, p_mul, p_div;
+                if (!esp_app_rainmaker_get_elec_scaling(src_addr, src_ep,
+                        &v_mul, &v_div, &i_mul, &i_div, &p_mul, &p_div)) {
+                    /* defaults if device not found */
+                    v_mul=1; v_div=1; i_mul=1; i_div=1000; p_mul=1; p_div=1;
+                }
+                if (var->attribute.id == 0x050B) {
+                    int16_t raw = *(int16_t *)var->attribute.data.value;
+                    float watts = (float)raw * p_mul / p_div;
+                    ESP_LOGI(TAG, "[0x%04X EP%d] Active Power (poll): %.1f W", src_addr, src_ep, watts);
+                    esp_app_rainmaker_update_power(src_addr, src_ep, watts);
+                } else if (var->attribute.id == 0x0508) {
+                    uint16_t raw = *(uint16_t *)var->attribute.data.value;
+                    float amps = (float)raw * i_mul / i_div;
+                    ESP_LOGI(TAG, "[0x%04X EP%d] Current (poll): %.3f A", src_addr, src_ep, amps);
+                    esp_app_rainmaker_update_current(src_addr, src_ep, amps);
+                } else if (var->attribute.id == 0x0505) {
+                    uint16_t raw = *(uint16_t *)var->attribute.data.value;
+                    float volts = (float)raw * v_mul / v_div;
+                    ESP_LOGI(TAG, "[0x%04X EP%d] Voltage (poll): %.1f V", src_addr, src_ep, volts);
+                    esp_app_rainmaker_update_voltage(src_addr, src_ep, volts);
+                }
+            }
+        }
+
         /* Battery percentage (cluster 0x0001, attr 0x0021) */
-        if (cluster == ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG &&
+        else if (cluster == ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG &&
             var->attribute.id == 0x0021) {
             uint8_t raw     = *(uint8_t *)var->attribute.data.value;
             uint8_t percent = raw / 2;
@@ -596,19 +770,18 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         ESP_LOGI(TAG, "New device commissioned or rejoined (short: 0x%04hx)",
                  dev_annce_params->device_short_addr);
         {
-            /* Skip match_cluster entirely — it returns 0xFFFF on this SDK
-             * when num_in_clusters=0.  Go straight to simple_desc on EP1.
-             * Nearly all HA end-devices use endpoint 1 as their primary EP. */
+            /* First discover active endpoints — device may not use EP1.
+             * Smart plugs, multi-channel devices often use EP2, EP3, etc.
+             * active_ep_cb will then query simple_desc on each endpoint found. */
             uint16_t addr = dev_annce_params->device_short_addr;
+            esp_zb_zdo_active_ep_req_param_t ep_req = {
+                .addr_of_interest = addr,
+            };
             device_params_t *device = (device_params_t *)malloc(sizeof(device_params_t));
             if (device) {
                 device->short_addr = addr;
-                device->endpoint   = 1;
-                esp_zb_zdo_simple_desc_req_param_t req = {
-                    .addr_of_interest = addr,
-                    .endpoint         = 1,
-                };
-                esp_zb_zdo_simple_desc_req(&req, simple_desc_cb, (void *)device);
+                device->endpoint   = 0;  /* will be filled per endpoint */
+                esp_zb_zdo_active_ep_req(&ep_req, active_ep_cb, (void *)device);
             }
         }
         break;

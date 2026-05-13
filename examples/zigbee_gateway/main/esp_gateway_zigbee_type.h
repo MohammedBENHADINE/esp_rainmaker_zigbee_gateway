@@ -10,6 +10,7 @@
 #pragma once
 #include <esp_rmaker_core.h>
 #include <esp_zigbee_core.h>
+#include <esp_timer.h>
 
 #define ZB_IC_KEY_SIZE  16
 
@@ -35,6 +36,7 @@ typedef struct device_params_s {
     esp_zb_ieee_addr_t ieee_addr;
     uint8_t  endpoint;
     uint16_t short_addr;
+    uint8_t  retry_count;  /* simple_desc retry counter */
 } device_params_t;
 
 /* Pending Tuya DP command — queued until device wakes up */
@@ -46,11 +48,23 @@ typedef struct tuya_pending_dp_s {
     struct tuya_pending_dp_s *next;
 } tuya_pending_dp_t;
 
+/* Electrical measurement scaling factors (read from device on join) */
+typedef struct {
+    uint16_t voltage_multiplier;    /* ACVoltageMultiplier 0x0600 */
+    uint16_t voltage_divisor;       /* ACVoltageDivisor    0x0601 */
+    uint16_t current_multiplier;    /* ACCurrentMultiplier 0x0602 */
+    uint16_t current_divisor;       /* ACCurrentDivisor    0x0603 */
+    uint16_t power_multiplier;      /* ACPowerMultiplier   0x0604 */
+    uint16_t power_divisor;         /* ACPowerDivisor      0x0605 */
+} elec_scaling_t;
+
 typedef struct esp_rainmaker_gateway_end_device_list_s {
     esp_rmaker_device_t              *device;
     uint16_t                          device_type;
     device_params_t                   zigbee_info;
     bool                              attribute_value;
-    tuya_pending_dp_t                *pending_dps;  /* queue of DPs to send on next wake */
+    tuya_pending_dp_t                *pending_dps;
+    elec_scaling_t                    elec_scale;   /* for smart plugs */
+    esp_timer_handle_t                poll_timer;   /* NULL = not polling */
     struct esp_rainmaker_gateway_end_device_list_s *next;
 } esp_rainmaker_gateway_joining_device_list_t;

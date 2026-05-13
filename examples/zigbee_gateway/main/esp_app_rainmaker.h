@@ -23,6 +23,27 @@ esp_err_t esp_app_rainmaker_update_ias_param(uint16_t short_address,
                                               uint8_t  endpoint,
                                               bool     value);
 
+/* Start periodic electrical measurement polling for smart plugs */
+esp_err_t esp_app_rainmaker_start_plug_polling(uint16_t short_address, uint8_t endpoint);
+
+/* Update electrical measurement scaling factors (read from device on join) */
+esp_err_t esp_app_rainmaker_update_elec_scaling(uint16_t short_address, uint8_t endpoint,
+                                                  uint16_t attr_id, uint16_t value);
+
+/* Get electrical scaling for a device — returns false if device not found */
+bool esp_app_rainmaker_get_elec_scaling(uint16_t short_address, uint8_t endpoint,
+                                         uint16_t *v_mul, uint16_t *v_div,
+                                         uint16_t *i_mul, uint16_t *i_div,
+                                         uint16_t *p_mul, uint16_t *p_div);
+
+/* On/Off state update (confirmed read-back from device) */
+esp_err_t esp_app_rainmaker_update_onoff(uint16_t short_address, uint8_t endpoint, bool state);
+
+/* Power monitoring updates (smart plugs) */
+esp_err_t esp_app_rainmaker_update_power(uint16_t short_address, uint8_t endpoint, float watts);
+esp_err_t esp_app_rainmaker_update_current(uint16_t short_address, uint8_t endpoint, float amps);
+esp_err_t esp_app_rainmaker_update_voltage(uint16_t short_address, uint8_t endpoint, float volts);
+
 /* Temperature update (°C, float) */
 esp_err_t esp_app_rainmaker_update_temperature(uint16_t short_address,
                                                 uint8_t  endpoint,

@@ -275,14 +275,27 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
     const char *param_name = esp_rmaker_param_get_name(param);
 
     if (strcmp(param_name, ESP_RMAKER_DEF_POWER_NAME) == 0) {
-        /* On/Off light control */
+        /* On/Off light/plug control */
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         device_params_t info = {
             .short_addr = (uint16_t)(private_data >> 16),
             .endpoint   = (uint8_t)(private_data),
         };
         esp_gateway_control_light_on_off(val.val.b, &info);
+        /* Report optimistically — confirmed by read-back in attribute report handler */
         esp_rmaker_param_update_and_report(param, val);
+        /* Read On/Off attribute back to confirm device applied the command.
+         * TS011F plugs (fw >= 1.0.5) don't push state autonomously. */
+        uint16_t on_off_attr = ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID;
+        esp_zb_zcl_read_attr_cmd_t read_req = {0};
+        read_req.zcl_basic_cmd.dst_addr_u.addr_short = info.short_addr;
+        read_req.zcl_basic_cmd.dst_endpoint          = info.endpoint;
+        read_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+        read_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+        read_req.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
+        read_req.attr_number  = 1;
+        read_req.attr_field   = &on_off_attr;
+        esp_zb_zcl_read_attr_cmd_req(&read_req);
         return ESP_OK;
     }
 
@@ -437,10 +450,24 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
 
     switch (device_type) {
 
-    /* ── On/Off light ── */
+    /* ── On/Off light / smart plug ── */
     case ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID:
         snprintf(device_name, sizeof(device_name), "Light_0x%04X_%d", short_address, endpoint);
         device = esp_rmaker_lightbulb_device_create(device_name, (void *)priv, false);
+        if (device) {
+            /* Power monitoring params — present on smart plugs (TS011F etc.)
+             * Note: lightbulb_device_create already adds "Power" (on/off bool).
+             * We use "Active Power" for wattage to avoid collision. */
+            esp_rmaker_param_t *pp = esp_rmaker_param_create(
+                "Active Power", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ);
+            esp_rmaker_device_add_param(device, pp);
+            esp_rmaker_param_t *pc = esp_rmaker_param_create(
+                "Current", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ);
+            esp_rmaker_device_add_param(device, pc);
+            esp_rmaker_param_t *pv = esp_rmaker_param_create(
+                "Voltage", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ);
+            esp_rmaker_device_add_param(device, pv);
+        }
         break;
 
     /* ── Door / window sensor ── */
@@ -549,11 +576,13 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
 
     if (!device) { free(priv); return ESP_ERR_NO_MEM; }
 
-    /* Battery % — present on all battery-powered devices (cluster 0x0001) */
-    esp_rmaker_param_t *bat = esp_rmaker_param_create(
-        PARAM_BATTERY, NULL,
-        esp_rmaker_int(0), PROP_FLAG_READ);
-    esp_rmaker_device_add_param(device, bat);
+    /* Battery % — only for battery-powered devices, not mains-powered plugs/lights */
+    if (device_type != ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID) {
+        esp_rmaker_param_t *bat = esp_rmaker_param_create(
+            PARAM_BATTERY, NULL,
+            esp_rmaker_int(0), PROP_FLAG_READ);
+        esp_rmaker_device_add_param(device, bat);
+    }
 
     /* Delete param — trigger button.  Write callback ignores val==false. */
     esp_rmaker_param_t *del = esp_rmaker_param_create(
@@ -568,7 +597,15 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
     node->device          = device;
     node->device_type     = device_type;
     node->attribute_value = false;
-    node->pending_dps     = NULL;  /* no pending commands yet */
+    node->pending_dps     = NULL;
+    /* Default scaling: multiplier=1, divisor=1 (raw value = real value) */
+    node->elec_scale.voltage_multiplier = 1;
+    node->elec_scale.voltage_divisor    = 1;
+    node->elec_scale.current_multiplier = 1;
+    node->elec_scale.current_divisor    = 1000; /* current in mA by default */
+    node->elec_scale.power_multiplier   = 1;
+    node->elec_scale.power_divisor      = 1;
+    node->poll_timer                    = NULL;
     node->zigbee_info.endpoint   = endpoint;
     node->zigbee_info.short_addr = short_address;
     node->next            = end_device_list;
@@ -865,6 +902,80 @@ esp_err_t esp_app_rainmaker_flush_pending_dps(uint16_t short_address, uint8_t en
     return ESP_OK;
 }
 
+esp_err_t esp_app_rainmaker_update_onoff(uint16_t short_address, uint8_t endpoint, bool state)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, ESP_RMAKER_DEF_POWER_NAME);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_bool(state));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_power(uint16_t short_address, uint8_t endpoint, float watts)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, "Active Power");
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(watts));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_current(uint16_t short_address, uint8_t endpoint, float amps)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, "Current");
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(amps));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_voltage(uint16_t short_address, uint8_t endpoint, float volts)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, "Voltage");
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(volts));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_elec_scaling(uint16_t short_address, uint8_t endpoint,
+                                                  uint16_t attr_id, uint16_t value)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    if (value == 0) value = 1;  /* guard against divide-by-zero */
+    switch (attr_id) {
+    case 0x0600: node->elec_scale.voltage_multiplier = value; break;
+    case 0x0601: node->elec_scale.voltage_divisor    = value; break;
+    case 0x0602: node->elec_scale.current_multiplier = value; break;
+    case 0x0603: node->elec_scale.current_divisor    = value; break;
+    case 0x0604: node->elec_scale.power_multiplier   = value; break;
+    case 0x0605: node->elec_scale.power_divisor      = value; break;
+    }
+    ESP_LOGI("esp_app_rainmaker", "[0x%04X EP%d] Elec scale attr 0x%04X = %d",
+             short_address, endpoint, attr_id, value);
+    return ESP_OK;
+}
+
+bool esp_app_rainmaker_get_elec_scaling(uint16_t short_address, uint8_t endpoint,
+                                         uint16_t *v_mul, uint16_t *v_div,
+                                         uint16_t *i_mul, uint16_t *i_div,
+                                         uint16_t *p_mul, uint16_t *p_div)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return false;
+    *v_mul = node->elec_scale.voltage_multiplier;
+    *v_div = node->elec_scale.voltage_divisor;
+    *i_mul = node->elec_scale.current_multiplier;
+    *i_div = node->elec_scale.current_divisor;
+    *p_mul = node->elec_scale.power_multiplier;
+    *p_div = node->elec_scale.power_divisor;
+    return true;
+}
 esp_err_t esp_app_rainmaker_update_temperature(uint16_t short_address, uint8_t endpoint, float celsius)
 {
     esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
@@ -910,8 +1021,80 @@ esp_err_t esp_app_rainmaker_update_illuminance(uint16_t short_address, uint8_t e
 }
 
 /* -----------------------------------------------------------------------
- * Resume devices from NVS on boot
+ * Electrical measurement polling for smart plugs
+ * TS011F fw >= 1.0.5 disables autonomous reporting — must poll.
  * --------------------------------------------------------------------- */
+
+#define PLUG_POLL_INTERVAL_MS  10000  /* poll every 10 seconds */
+
+typedef struct {
+    uint16_t short_addr;
+    uint8_t  endpoint;
+} plug_poll_ctx_t;
+
+static void plug_poll_timer_cb(void *arg)
+{
+    plug_poll_ctx_t *ctx = (plug_poll_ctx_t *)arg;
+
+    /* Read On/Off state */
+    uint16_t on_off_attr = ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID;
+    esp_zb_zcl_read_attr_cmd_t req = {0};
+    req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
+    req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
+    req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    req.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
+    req.attr_number  = 1;
+    req.attr_field   = &on_off_attr;
+    esp_zb_zcl_read_attr_cmd_req(&req);
+
+    /* Read electrical measurement: Voltage(0x0505), Current(0x0508), ActivePower(0x050B) */
+    static uint16_t elec_attrs[] = {0x0505, 0x0508, 0x050B};
+    esp_zb_zcl_read_attr_cmd_t elec_req = {0};
+    elec_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
+    elec_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
+    elec_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    elec_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    elec_req.clusterID    = 0x0B04;  /* Electrical Measurement */
+    elec_req.attr_number  = 3;
+    elec_req.attr_field   = elec_attrs;
+    esp_zb_zcl_read_attr_cmd_req(&elec_req);
+}
+
+esp_err_t esp_app_rainmaker_start_plug_polling(uint16_t short_address, uint8_t endpoint)
+{
+    /* Guard: don't start a second timer if already polling */
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (node && node->poll_timer != NULL) {
+        ESP_LOGD(TAG, "[0x%04X EP%d] Polling already running — skipping", short_address, endpoint);
+        return ESP_OK;
+    }
+
+    plug_poll_ctx_t *ctx = malloc(sizeof(plug_poll_ctx_t));
+    if (!ctx) return ESP_ERR_NO_MEM;
+    ctx->short_addr = short_address;
+    ctx->endpoint   = endpoint;
+
+    esp_timer_handle_t timer;
+    esp_timer_create_args_t args = {
+        .callback        = plug_poll_timer_cb,
+        .arg             = ctx,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name            = "plug_poll",
+    };
+    esp_err_t err = esp_timer_create(&args, &timer);
+    if (err != ESP_OK) { free(ctx); return err; }
+    esp_timer_start_periodic(timer, PLUG_POLL_INTERVAL_MS * 1000ULL);
+
+    /* Store timer handle in device node to prevent duplicates */
+    if (node) node->poll_timer = timer;
+
+    ESP_LOGI(TAG, "[0x%04X EP%d] Started electrical measurement polling (%ds interval)",
+             short_address, endpoint, PLUG_POLL_INTERVAL_MS / 1000);
+    return ESP_OK;
+}
+
+
 
 static void resume_device(void)
 {
@@ -923,6 +1106,21 @@ static void resume_device(void)
             if (app_gateway_read_device_info(device_addrs[i], &endpoint, &type) == ESP_OK &&
                 esp_app_rainmaker_add_end_device(type, device_addrs[i], endpoint, false) == ESP_OK) {
                 device_count++;
+                /* Start polling for mains-powered On/Off devices (smart plugs) */
+                if (type == ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID) {
+                    /* Read scaling factors from device */
+                    static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
+                    esp_zb_zcl_read_attr_cmd_t scale_req = {0};
+                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+                    scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+                    scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+                    scale_req.clusterID    = 0x0B04;
+                    scale_req.attr_number  = 6;
+                    scale_req.attr_field   = scale_attrs;
+                    esp_zb_zcl_read_attr_cmd_req(&scale_req);
+                    esp_app_rainmaker_start_plug_polling(device_addrs[i], endpoint);
+                }
             }
         }
     }
