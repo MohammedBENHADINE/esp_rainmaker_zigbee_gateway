@@ -53,6 +53,8 @@
 #define PARAM_SENSITIVITY    "Sensitivity"
 #define PARAM_KEEP_TIME      "Keep Time"
 #define PARAM_DELETE         "Delete device"
+#define PARAM_ENERGY         "Energy (kWh)"
+#define PARAM_ENERGY_RESET   "Reset Energy"
 
 static const char *TAG = "esp_app_rainmaker";
 
@@ -282,20 +284,8 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
             .endpoint   = (uint8_t)(private_data),
         };
         esp_gateway_control_light_on_off(val.val.b, &info);
-        /* Report optimistically — confirmed by read-back in attribute report handler */
-        esp_rmaker_param_update_and_report(param, val);
-        /* Read On/Off attribute back to confirm device applied the command.
-         * TS011F plugs (fw >= 1.0.5) don't push state autonomously. */
-        uint16_t on_off_attr = ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID;
-        esp_zb_zcl_read_attr_cmd_t read_req = {0};
-        read_req.zcl_basic_cmd.dst_addr_u.addr_short = info.short_addr;
-        read_req.zcl_basic_cmd.dst_endpoint          = info.endpoint;
-        read_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
-        read_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-        read_req.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
-        read_req.attr_number  = 1;
-        read_req.attr_field   = &on_off_attr;
-        esp_zb_zcl_read_attr_cmd_req(&read_req);
+        /* Do not report optimistically — device pushes On/Off state via
+         * attribute report (~60ms later) which is the single source of truth. */
         return ESP_OK;
     }
 
@@ -321,6 +311,129 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
 
         esp_app_rainmaker_send_tuya_dp(short_addr, endpoint, dp_id,
                                        0x04 /* ENUM */, &dp_val, 1);
+        esp_rmaker_param_update_and_report(param, val);
+        return ESP_OK;
+    }
+
+    if (strcmp(param_name, PARAM_ENERGY_RESET) == 0) {
+        /* Only act on true (trigger fires true then false) */
+        if (!val.val.b) return ESP_OK;
+        uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
+        uint16_t short_addr = (uint16_t)(private_data >> 16);
+        uint8_t  endpoint   = (uint8_t)(private_data);
+        /* TS011F energy reset: send command 0x00 (resetFactDefault) to
+         * cluster 0x0000 (genBasic). This is the only known working method
+         * for this device — seMetering has no reset command. */
+        esp_zb_zcl_custom_cluster_cmd_req_t cmd = {0};
+        cmd.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+        cmd.zcl_basic_cmd.dst_endpoint          = endpoint;
+        cmd.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+        cmd.address_mode     = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+        cmd.profile_id       = ESP_ZB_AF_HA_PROFILE_ID;
+        cmd.cluster_id       = 0x0000; /* genBasic */
+        cmd.custom_cmd_id    = 0x00;   /* resetFactDefault */
+        cmd.dis_default_resp = true;
+        cmd.direction        = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV;
+        cmd.data.type        = ESP_ZB_ZCL_ATTR_TYPE_NULL;
+        cmd.data.size        = 0;
+        cmd.data.value       = NULL;
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_zcl_custom_cluster_cmd_req(&cmd);
+        esp_zb_lock_release();
+        ESP_LOGI(TAG, "[0x%04X EP%d] Sent energy reset command (genBasic resetFactDefault)",
+                 short_addr, endpoint);
+        /* Report param back to false so the trigger resets visually */
+        esp_rmaker_param_update_and_report(param, esp_rmaker_bool(false));
+        return ESP_OK;
+    }
+
+    if (strcmp(param_name, "Power Outage Memory") == 0) {
+        uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
+        uint16_t short_addr = (uint16_t)(private_data >> 16);
+        uint8_t  endpoint   = (uint8_t)(private_data);
+        /* cluster 0xe001 (manuSpecificTuya_3), attr 0xd010: 0=off, 1=on, 2=restore */
+        static uint8_t attr_val_mem;
+        if      (strcmp(val.val.s, "off")     == 0) attr_val_mem = 0;
+        else if (strcmp(val.val.s, "on")      == 0) attr_val_mem = 1;
+        else if (strcmp(val.val.s, "restore") == 0) attr_val_mem = 2;
+        else { ESP_LOGW(TAG, "Unknown power memory: %s", val.val.s); return ESP_OK; }
+        esp_zb_zcl_attribute_t attr_field = {
+            0xd010, {ESP_ZB_ZCL_ATTR_TYPE_U8, sizeof(uint8_t), &attr_val_mem}
+        };
+        esp_zb_zcl_write_attr_cmd_t wcmd = {
+            .zcl_basic_cmd.dst_addr_u.addr_short = short_addr,
+            .zcl_basic_cmd.dst_endpoint          = endpoint,
+            .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
+            .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+            .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+            .clusterID    = 0xe001,
+            .attr_number  = 1,
+            .attr_field   = &attr_field,
+        };
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_zcl_write_attr_cmd_req(&wcmd);
+        esp_zb_lock_release();
+        ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory → %s (raw=%d)", short_addr, endpoint, val.val.s, attr_val_mem);
+        esp_rmaker_param_update_and_report(param, val);
+        return ESP_OK;
+    }
+
+    if (strcmp(param_name, "Indicator Mode") == 0) {
+        uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
+        uint16_t short_addr = (uint16_t)(private_data >> 16);
+        uint8_t  endpoint   = (uint8_t)(private_data);
+        /* cluster 0xe001, attr 0xd030: 0=off, 1=off/on, 2=on/off, 3=on */
+        static uint8_t attr_val_ind;
+        if      (strcmp(val.val.s, "off")    == 0) attr_val_ind = 0;
+        else if (strcmp(val.val.s, "off/on") == 0) attr_val_ind = 1;
+        else if (strcmp(val.val.s, "on/off") == 0) attr_val_ind = 2;
+        else if (strcmp(val.val.s, "on")     == 0) attr_val_ind = 3;
+        else { ESP_LOGW(TAG, "Unknown indicator mode: %s", val.val.s); return ESP_OK; }
+        esp_zb_zcl_attribute_t attr_field = {
+            0xd030, {ESP_ZB_ZCL_ATTR_TYPE_U8, sizeof(uint8_t), &attr_val_ind}
+        };
+        esp_zb_zcl_write_attr_cmd_t wcmd = {
+            .zcl_basic_cmd.dst_addr_u.addr_short = short_addr,
+            .zcl_basic_cmd.dst_endpoint          = endpoint,
+            .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
+            .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+            .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+            .clusterID    = 0xe001,
+            .attr_number  = 1,
+            .attr_field   = &attr_field,
+        };
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_zcl_write_attr_cmd_req(&wcmd);
+        esp_zb_lock_release();
+        ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode → %s (raw=%d)", short_addr, endpoint, val.val.s, attr_val_ind);
+        esp_rmaker_param_update_and_report(param, val);
+        return ESP_OK;
+    }
+
+    if (strcmp(param_name, "Child Lock") == 0) {
+        uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
+        uint16_t short_addr = (uint16_t)(private_data >> 16);
+        uint8_t  endpoint   = (uint8_t)(private_data);
+        /* cluster 0xe001, attr 0xd020: 0=unlock, 1=lock */
+        static uint8_t attr_val_lock;
+        attr_val_lock = val.val.b ? 1 : 0;
+        esp_zb_zcl_attribute_t attr_field = {
+            0xd020, {ESP_ZB_ZCL_ATTR_TYPE_U8, sizeof(uint8_t), &attr_val_lock}
+        };
+        esp_zb_zcl_write_attr_cmd_t wcmd = {
+            .zcl_basic_cmd.dst_addr_u.addr_short = short_addr,
+            .zcl_basic_cmd.dst_endpoint          = endpoint,
+            .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
+            .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+            .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+            .clusterID    = 0xe001,
+            .attr_number  = 1,
+            .attr_field   = &attr_field,
+        };
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_zcl_write_attr_cmd_req(&wcmd);
+        esp_zb_lock_release();
+        ESP_LOGI(TAG, "[0x%04X EP%d] Child Lock → %s", short_addr, endpoint, val.val.b ? "LOCK" : "UNLOCK");
         esp_rmaker_param_update_and_report(param, val);
         return ESP_OK;
     }
@@ -459,14 +572,49 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
              * Note: lightbulb_device_create already adds "Power" (on/off bool).
              * We use "Active Power" for wattage to avoid collision. */
             esp_rmaker_param_t *pp = esp_rmaker_param_create(
-                "Active Power", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ);
+                "Active Power", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pp, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, pp);
             esp_rmaker_param_t *pc = esp_rmaker_param_create(
-                "Current", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ);
+                "Current", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pc, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, pc);
             esp_rmaker_param_t *pv = esp_rmaker_param_create(
-                "Voltage", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ);
+                "Voltage", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pv, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, pv);
+            /* Energy counter (kWh) from seMetering cluster */
+            esp_rmaker_param_t *pe = esp_rmaker_param_create(
+                PARAM_ENERGY, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pe, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, pe);
+            esp_rmaker_param_t *pr = esp_rmaker_param_create(
+                PARAM_ENERGY_RESET, NULL, esp_rmaker_bool(false),
+                PROP_FLAG_READ | PROP_FLAG_WRITE);
+            esp_rmaker_param_add_ui_type(pr, ESP_RMAKER_UI_TRIGGER);
+            esp_rmaker_device_add_param(device, pr);
+            /* Power outage memory — cluster 0xe001 attr 0xd010 */
+            esp_rmaker_param_t *pmem = esp_rmaker_param_create(
+                "Power Outage Memory", NULL,
+                esp_rmaker_str("off"), PROP_FLAG_READ | PROP_FLAG_WRITE);
+            static const char *mem_list[] = {"off", "on", "restore"};
+            esp_rmaker_param_add_valid_str_list(pmem, mem_list, 3);
+            esp_rmaker_param_add_ui_type(pmem, ESP_RMAKER_UI_DROPDOWN);
+            esp_rmaker_device_add_param(device, pmem);
+            /* Indicator LED mode — cluster 0xe001 attr 0xd030 */
+            esp_rmaker_param_t *pind = esp_rmaker_param_create(
+                "Indicator Mode", NULL,
+                esp_rmaker_str("off/on"), PROP_FLAG_READ | PROP_FLAG_WRITE);
+            static const char *ind_list[] = {"off", "off/on", "on/off", "on"};
+            esp_rmaker_param_add_valid_str_list(pind, ind_list, 4);
+            esp_rmaker_param_add_ui_type(pind, ESP_RMAKER_UI_DROPDOWN);
+            esp_rmaker_device_add_param(device, pind);
+            /* Child lock — cluster 0xe001 attr 0xd020 */
+            esp_rmaker_param_t *plock = esp_rmaker_param_create(
+                "Child Lock", NULL,
+                esp_rmaker_bool(false), PROP_FLAG_READ | PROP_FLAG_WRITE);
+            esp_rmaker_param_add_ui_type(plock, ESP_RMAKER_UI_TOGGLE);
+            esp_rmaker_device_add_param(device, plock);
         }
         break;
 
@@ -479,7 +627,7 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 esp_rmaker_name_param_create(ESP_RMAKER_DEF_NAME_PARAM, device_name));
             esp_rmaker_param_t *p = esp_rmaker_param_create(
                 PARAM_DOOR_STATUS, ESP_RMAKER_PARAM_MODE,
-                esp_rmaker_bool(false), PROP_FLAG_READ);
+                esp_rmaker_bool(false), PROP_FLAG_READ | PROP_FLAG_SIMPLE_TIME_SERIES);
             esp_rmaker_param_add_ui_type(p, ESP_RMAKER_UI_TOGGLE);
             esp_rmaker_device_add_param(device, p);
         }
@@ -494,7 +642,7 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 esp_rmaker_name_param_create(ESP_RMAKER_DEF_NAME_PARAM, device_name));
             esp_rmaker_param_t *p = esp_rmaker_param_create(
                 "Leak", ESP_RMAKER_PARAM_MODE,
-                esp_rmaker_bool(false), PROP_FLAG_READ);
+                esp_rmaker_bool(false), PROP_FLAG_READ | PROP_FLAG_SIMPLE_TIME_SERIES);
             esp_rmaker_param_add_ui_type(p, ESP_RMAKER_UI_TOGGLE);
             esp_rmaker_device_add_param(device, p);
         }
@@ -509,7 +657,7 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 esp_rmaker_name_param_create(ESP_RMAKER_DEF_NAME_PARAM, device_name));
             esp_rmaker_param_t *p = esp_rmaker_param_create(
                 PARAM_MOTION, ESP_RMAKER_PARAM_MODE,
-                esp_rmaker_bool(false), PROP_FLAG_READ);
+                esp_rmaker_bool(false), PROP_FLAG_READ | PROP_FLAG_SIMPLE_TIME_SERIES);
             esp_rmaker_param_add_ui_type(p, ESP_RMAKER_UI_TOGGLE);
             esp_rmaker_device_add_param(device, p);
         }
@@ -524,12 +672,13 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 esp_rmaker_name_param_create(ESP_RMAKER_DEF_NAME_PARAM, device_name));
             esp_rmaker_param_t *pm = esp_rmaker_param_create(
                 PARAM_MOTION, ESP_RMAKER_PARAM_MODE,
-                esp_rmaker_bool(false), PROP_FLAG_READ);
+                esp_rmaker_bool(false), PROP_FLAG_READ | PROP_FLAG_SIMPLE_TIME_SERIES);
             esp_rmaker_param_add_ui_type(pm, ESP_RMAKER_UI_TOGGLE);
             esp_rmaker_device_add_param(device, pm);
             esp_rmaker_param_t *pi = esp_rmaker_param_create(
                 PARAM_ILLUMINANCE, NULL,
-                esp_rmaker_int(0), PROP_FLAG_READ);
+                esp_rmaker_int(0), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pi, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, pi);
             /* Sensitivity: selectable list — writable */
             esp_rmaker_param_t *ps = esp_rmaker_param_create(
@@ -559,11 +708,13 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 esp_rmaker_name_param_create(ESP_RMAKER_DEF_NAME_PARAM, device_name));
             esp_rmaker_param_t *pt = esp_rmaker_param_create(
                 PARAM_TEMPERATURE, ESP_RMAKER_PARAM_TEMPERATURE,
-                esp_rmaker_float(0.0f), PROP_FLAG_READ);
+                esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pt, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, pt);
             esp_rmaker_param_t *ph = esp_rmaker_param_create(
                 PARAM_HUMIDITY, NULL,
-                esp_rmaker_float(0.0f), PROP_FLAG_READ);
+                esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(ph, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, ph);
         }
         break;
@@ -580,7 +731,8 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
     if (device_type != ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID) {
         esp_rmaker_param_t *bat = esp_rmaker_param_create(
             PARAM_BATTERY, NULL,
-            esp_rmaker_int(0), PROP_FLAG_READ);
+            esp_rmaker_int(0), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+        esp_rmaker_param_add_ui_type(bat, ESP_RMAKER_UI_TEXT);
         esp_rmaker_device_add_param(device, bat);
     }
 
@@ -881,6 +1033,8 @@ esp_err_t esp_app_rainmaker_flush_pending_dps(uint16_t short_address, uint8_t en
         ESP_LOGD(TAG, "[0x%04X EP%d] flush: device not in list — queue skipped", short_address, endpoint);
         return ESP_OK;
     }
+
+    /* Device is awake — flush any pending Tuya DP commands */
     if (!node->pending_dps) return ESP_OK;
 
     ESP_LOGI(TAG, "[0x%04X EP%d] Device awake — flushing pending DP commands",
@@ -939,6 +1093,40 @@ esp_err_t esp_app_rainmaker_update_voltage(uint16_t short_address, uint8_t endpo
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, "Voltage");
     if (!p) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_update_and_report(p, esp_rmaker_float(volts));
+    return ESP_OK;
+}
+
+/* Update a string param on the plug device (indicator_mode, power_outage_memory) */
+esp_err_t esp_app_rainmaker_update_plug_setting(uint16_t short_address, uint8_t endpoint,
+                                                  const char *param_name, const char *value)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, param_name);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_str(value));
+    return ESP_OK;
+}
+
+/* Update a bool param on the plug device (child_lock) */
+esp_err_t esp_app_rainmaker_update_plug_bool(uint16_t short_address, uint8_t endpoint,
+                                               const char *param_name, bool value)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, param_name);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_bool(value));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_energy(uint16_t short_address, uint8_t endpoint, float kwh)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_ENERGY);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(kwh));
     return ESP_OK;
 }
 
@@ -1025,7 +1213,7 @@ esp_err_t esp_app_rainmaker_update_illuminance(uint16_t short_address, uint8_t e
  * TS011F fw >= 1.0.5 disables autonomous reporting — must poll.
  * --------------------------------------------------------------------- */
 
-#define PLUG_POLL_INTERVAL_MS  10000  /* poll every 10 seconds */
+#define PLUG_POLL_INTERVAL_MS  45000  /* poll every 45 seconds */
 
 typedef struct {
     uint16_t short_addr;
@@ -1035,18 +1223,6 @@ typedef struct {
 static void plug_poll_timer_cb(void *arg)
 {
     plug_poll_ctx_t *ctx = (plug_poll_ctx_t *)arg;
-
-    /* Read On/Off state */
-    uint16_t on_off_attr = ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID;
-    esp_zb_zcl_read_attr_cmd_t req = {0};
-    req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
-    req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
-    req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
-    req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-    req.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
-    req.attr_number  = 1;
-    req.attr_field   = &on_off_attr;
-    esp_zb_zcl_read_attr_cmd_req(&req);
 
     /* Read electrical measurement: Voltage(0x0505), Current(0x0508), ActivePower(0x050B) */
     static uint16_t elec_attrs[] = {0x0505, 0x0508, 0x050B};
@@ -1059,6 +1235,18 @@ static void plug_poll_timer_cb(void *arg)
     elec_req.attr_number  = 3;
     elec_req.attr_field   = elec_attrs;
     esp_zb_zcl_read_attr_cmd_req(&elec_req);
+
+    /* Read seMetering: CurrentSummationDelivered (0x0000) = cumulative energy */
+    static uint16_t meter_attr = 0x0000;
+    esp_zb_zcl_read_attr_cmd_t meter_req = {0};
+    meter_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
+    meter_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
+    meter_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    meter_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    meter_req.clusterID    = 0x0702; /* seMetering */
+    meter_req.attr_number  = 1;
+    meter_req.attr_field   = &meter_attr;
+    esp_zb_zcl_read_attr_cmd_req(&meter_req);
 }
 
 esp_err_t esp_app_rainmaker_start_plug_polling(uint16_t short_address, uint8_t endpoint)
@@ -1119,6 +1307,28 @@ static void resume_device(void)
                     scale_req.attr_number  = 6;
                     scale_req.attr_field   = scale_attrs;
                     esp_zb_zcl_read_attr_cmd_req(&scale_req);
+                    /* Read genBasic manufacturer info */
+                    static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
+                    esp_zb_zcl_read_attr_cmd_t basic_req = {0};
+                    basic_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    basic_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+                    basic_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+                    basic_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+                    basic_req.clusterID    = 0x0000;
+                    basic_req.attr_number  = 3;
+                    basic_req.attr_field   = basic_attrs;
+                    esp_zb_zcl_read_attr_cmd_req(&basic_req);
+                    /* Read plug settings: power_outage(0xd010), child_lock(0xd020), indicator(0xd030) */
+                    static uint16_t plug_attrs[] = {0xd010, 0xd020, 0xd030};
+                    esp_zb_zcl_read_attr_cmd_t plug_req = {0};
+                    plug_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    plug_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+                    plug_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+                    plug_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+                    plug_req.clusterID    = 0xe001;
+                    plug_req.attr_number  = 3;
+                    plug_req.attr_field   = plug_attrs;
+                    esp_zb_zcl_read_attr_cmd_req(&plug_req);
                     esp_app_rainmaker_start_plug_polling(device_addrs[i], endpoint);
                 }
             }

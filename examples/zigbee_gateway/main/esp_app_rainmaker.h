@@ -44,6 +44,17 @@ esp_err_t esp_app_rainmaker_update_power(uint16_t short_address, uint8_t endpoin
 esp_err_t esp_app_rainmaker_update_current(uint16_t short_address, uint8_t endpoint, float amps);
 esp_err_t esp_app_rainmaker_update_voltage(uint16_t short_address, uint8_t endpoint, float volts);
 
+/* Update a string setting param on plug (indicator_mode, power_outage_memory) */
+esp_err_t esp_app_rainmaker_update_plug_setting(uint16_t short_address, uint8_t endpoint,
+                                                  const char *param_name, const char *value);
+
+/* Update a bool setting param on plug (child_lock) */
+esp_err_t esp_app_rainmaker_update_plug_bool(uint16_t short_address, uint8_t endpoint,
+                                               const char *param_name, bool value);
+
+/* Energy update (kWh, float) — from seMetering cluster 0x0702 attr 0x0000 */
+esp_err_t esp_app_rainmaker_update_energy(uint16_t short_address, uint8_t endpoint, float kwh);
+
 /* Temperature update (°C, float) */
 esp_err_t esp_app_rainmaker_update_temperature(uint16_t short_address,
                                                 uint8_t  endpoint,

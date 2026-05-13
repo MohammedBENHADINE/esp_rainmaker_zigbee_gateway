@@ -195,24 +195,18 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
     }
     else if (cluster == ESP_ZB_ZCL_CLUSTER_ID_ILLUMINANCE_MEASUREMENT &&
              attr_id == ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MEASURED_VALUE_ID) {
+        /* Tuya DP12 already reports illuminance directly — skip ZCL path to avoid
+         * duplicate MQTT publishes that blow the budget. Log only. */
         uint16_t raw = *(uint16_t *)val;
-        /* ZCL Illuminance cluster encodes lux as: raw = 10000 * log10(lux) + 1
-         * Decode: lux = 10 ^ ((raw - 1) / 10000)
-         * raw=0 means lux=0 (darkness), raw=1 means 1 lux */
-        uint32_t lux = 0;
-        if (raw > 1) {
-            lux = (uint32_t)pow(10.0f, (raw - 1) / 10000.0f);
-        }
-        ESP_LOGI(TAG, "[0x%04X EP%d] Illuminance: %lu lux (raw 0x%04X)", src_addr, src_ep, lux, raw);
-        esp_app_rainmaker_update_illuminance(src_addr, src_ep, (uint16_t)lux);
+        uint32_t lux = (raw > 1) ? (uint32_t)pow(10.0f, (raw - 1) / 10000.0f) : 0;
+        ESP_LOGD(TAG, "[0x%04X EP%d] Illuminance (ZCL, suppressed): %lu lux", src_addr, src_ep, lux);
     }
     else if (cluster == ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG &&
              attr_id == 0x0021) { /* BatteryPercentageRemaining */
-        /* ZCL battery percentage: value is in units of 0.5%, divide by 2 */
-        uint8_t raw     = *(uint8_t *)val;
-        uint8_t percent = raw / 2;
-        ESP_LOGI(TAG, "[0x%04X EP%d] Battery: %d%%", src_addr, src_ep, percent);
-        esp_app_rainmaker_update_battery(src_addr, src_ep, percent);
+        /* Tuya DP4 already reports battery % directly — suppress ZCL path
+         * to avoid duplicate MQTT publishes. Log only. */
+        uint8_t raw = *(uint8_t *)val;
+        ESP_LOGD(TAG, "[0x%04X EP%d] Battery (ZCL, suppressed): %d%%", src_addr, src_ep, raw / 2);
     }
     else if (cluster == 0x0006 &&  /* On/Off */
              attr_id == ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID) {
@@ -242,6 +236,14 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
             ESP_LOGI(TAG, "[0x%04X EP%d] Voltage: %.1f V", src_addr, src_ep, volts);
             esp_app_rainmaker_update_voltage(src_addr, src_ep, volts);
         }
+    }
+    /* seMetering CurrentSummationDelivered — unsolicited report */
+    else if (cluster == 0x0702 && attr_id == 0x0000) {
+        uint64_t raw = 0;
+        memcpy(&raw, val, 6); /* uint48 — 6 bytes on the wire */
+        float kwh = (float)raw / 100.0f;
+        ESP_LOGI(TAG, "[0x%04X EP%d] Energy: %.2f kWh", src_addr, src_ep, kwh);
+        esp_app_rainmaker_update_energy(src_addr, src_ep, kwh);
     }
     else {
         ESP_LOGD(TAG, "[0x%04X EP%d] Attr report cluster=0x%04X attr=0x%04X (unhandled)",
@@ -345,6 +347,30 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
          * that don't support Simple Descriptor but do support On/Off cluster. */
         ESP_LOGW(TAG, "[0x%04X EP%d] Simple desc permanently failed — registering as On/Off fallback",
                  short_addr, endpoint);
+        ESP_LOGI(TAG, "[DISC 0x%04X EP%d] No simple descriptor — probing known clusters:", short_addr, endpoint);
+        /* Read a basic attribute from each known TS011F cluster to confirm presence.
+         * Responses arrive in zb_read_attr_resp_handler and will log naturally.
+         * Clusters probed: genBasic(0x0000), genOnOff(0x0006),
+         *   haElectricalMeasurement(0x0B04), seMetering(0x0702) */
+        static const struct { uint16_t cluster; uint16_t attr; const char *name; } probes[] = {
+            { 0x0000, 0x0004, "genBasic(Manufacturer)"         },
+            { 0x0006, 0x0000, "genOnOff(OnOff)"                },
+            { 0x0B04, 0x0505, "haElectricalMeasurement(Vrms)"  },
+            { 0x0702, 0x0000, "seMetering(CurrentSummation)"   },
+        };
+        for (int p = 0; p < 4; p++) {
+            uint16_t attr = probes[p].attr;
+            esp_zb_zcl_read_attr_cmd_t probe = {0};
+            probe.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+            probe.zcl_basic_cmd.dst_endpoint          = endpoint;
+            probe.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+            probe.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            probe.clusterID    = probes[p].cluster;
+            probe.attr_number  = 1;
+            probe.attr_field   = &attr;
+            esp_zb_zcl_read_attr_cmd_req(&probe);
+            ESP_LOGI(TAG, "[DISC 0x%04X EP%d]   probing %s", short_addr, endpoint, probes[p].name);
+        }
         esp_app_rainmaker_add_joining_device(ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID,
                                              short_addr, endpoint);
         esp_app_rainmaker_start_plug_polling(short_addr, endpoint);
@@ -409,6 +435,32 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
             scale_req.attr_number  = 6;
             scale_req.attr_field   = scale_attrs;
             esp_zb_zcl_read_attr_cmd_req(&scale_req);
+        }
+        /* Read genBasic: ManufacturerName(0x0004), ModelIdentifier(0x0005), SWBuildID(0x4000) */
+        {
+            static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
+            esp_zb_zcl_read_attr_cmd_t basic_req = {0};
+            basic_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+            basic_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+            basic_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+            basic_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            basic_req.clusterID    = 0x0000; /* genBasic */
+            basic_req.attr_number  = 3;
+            basic_req.attr_field   = basic_attrs;
+            esp_zb_zcl_read_attr_cmd_req(&basic_req);
+        }
+        /* Read cluster 0xe001 plug settings: power_outage(0xd010), child_lock(0xd020), indicator(0xd030) */
+        {
+            static uint16_t plug_attrs[] = {0xd010, 0xd020, 0xd030};
+            esp_zb_zcl_read_attr_cmd_t plug_req = {0};
+            plug_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+            plug_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+            plug_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+            plug_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            plug_req.clusterID    = 0xe001;
+            plug_req.attr_number  = 3;
+            plug_req.attr_field   = plug_attrs;
+            esp_zb_zcl_read_attr_cmd_req(&plug_req);
         }
         esp_app_rainmaker_start_plug_polling(short_addr, endpoint);
         break;
@@ -485,6 +537,41 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             esp_app_rainmaker_update_onoff(src_addr, src_ep, state);
         }
 
+        /* cluster 0xe001 plug settings */
+        else if (cluster == 0xe001) {
+            uint8_t raw = *(uint8_t *)var->attribute.data.value;
+            if (var->attribute.id == 0xd010) {
+                static const char *mem[] = {"off", "on", "restore"};
+                const char *s = (raw <= 2) ? mem[raw] : "off";
+                ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory: %s", src_addr, src_ep, s);
+                esp_app_rainmaker_update_plug_setting(src_addr, src_ep, "Power Outage Memory", s);
+            } else if (var->attribute.id == 0xd020) {
+                ESP_LOGI(TAG, "[0x%04X EP%d] Child Lock: %s", src_addr, src_ep, raw ? "LOCK" : "UNLOCK");
+                esp_app_rainmaker_update_plug_bool(src_addr, src_ep, "Child Lock", raw != 0);
+            } else if (var->attribute.id == 0xd030) {
+                static const char *ind[] = {"off", "off/on", "on/off", "on"};
+                const char *s = (raw <= 3) ? ind[raw] : "off/on";
+                ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode: %s", src_addr, src_ep, s);
+                esp_app_rainmaker_update_plug_setting(src_addr, src_ep, "Indicator Mode", s);
+            }
+        }
+
+        /* genBasic manufacturer info */
+        else if (cluster == 0x0000) {
+            /* ZCL strings are length-prefixed — first byte is length, skip it */
+            char *str = (char *)var->attribute.data.value;
+            if (var->attribute.id == 0x0004) {
+                ESP_LOGI(TAG, "[0x%04X EP%d] Manufacturer: %.*s",
+                         src_addr, src_ep, (uint8_t)str[0], str + 1);
+            } else if (var->attribute.id == 0x0005) {
+                ESP_LOGI(TAG, "[0x%04X EP%d] Model: %.*s",
+                         src_addr, src_ep, (uint8_t)str[0], str + 1);
+            } else if (var->attribute.id == 0x4000) {
+                ESP_LOGI(TAG, "[0x%04X EP%d] SW Build: %.*s",
+                         src_addr, src_ep, (uint8_t)str[0], str + 1);
+            }
+        }
+
         /* Electrical measurement read responses (cluster 0x0B04) */
         /* Electrical measurement read responses (cluster 0x0B04) */
         else if (cluster == 0x0B04) {
@@ -528,6 +615,18 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             uint8_t percent = raw / 2;
             ESP_LOGI(TAG, "[0x%04X EP%d] Battery (read): %d%%", src_addr, src_ep, percent);
             esp_app_rainmaker_update_battery(src_addr, src_ep, percent);
+        }
+
+        /* seMetering CurrentSummationDelivered (cluster 0x0702, attr 0x0000) */
+        else if (cluster == 0x0702 && var->attribute.id == 0x0000) {
+            /* TS011F reports in units of 0.01 kWh (divisor=100) */
+            uint64_t raw = 0;
+            memcpy(&raw, var->attribute.data.value,
+                   (var->attribute.data.size < 8) ? var->attribute.data.size : 8);
+            float kwh = (float)raw / 100.0f;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Energy (poll): %.2f kWh (raw %llu)",
+                     src_addr, src_ep, kwh, (unsigned long long)raw);
+            esp_app_rainmaker_update_energy(src_addr, src_ep, kwh);
         }
 
         /* IAS Zone Type (cluster 0x0500, attr 0x0001) */
@@ -632,11 +731,10 @@ static esp_err_t tuya_dp_handler(const esp_zb_zcl_custom_cluster_command_message
                  src_addr, src_ep, dp_id, dp_type, dp_len, (unsigned long)val32);
 
         switch (dp_id) {
-        case 1:  /* Motion — BOOL */
+        case 1:  /* Motion — BOOL — handled by IAS zone handler, suppress here */
             if (dp_type == TUYA_DP_TYPE_BOOL) {
-                bool motion = (dp_val[0] != 0);
-                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP1 Motion: %s", src_addr, src_ep, motion ? "true" : "false");
-                esp_app_rainmaker_update_ias_param(src_addr, src_ep, motion);
+                ESP_LOGD(TAG, "[0x%04X EP%d] Tuya DP1 Motion (suppressed, IAS zone handles this)",
+                         src_addr, src_ep);
             }
             break;
 
