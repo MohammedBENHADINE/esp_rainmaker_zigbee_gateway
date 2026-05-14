@@ -365,18 +365,18 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         uint16_t short_addr = (uint16_t)(private_data >> 16);
         uint8_t  endpoint   = (uint8_t)(private_data);
-        /* cluster 0xE001 (manuSpecificTuya_3), attr 0xD010 (powerOnBehavior):
-         * 0=off, 1=on, 2=restore
-         * Z2M writes powerOnBehavior to manuSpecificTuya_3 for TS011F_plug_3
-         * (confirmed from Z2M debug log issue #6140 and device database entry). */
+        /* cluster 0x0006 (genOnOff), attr 0x8002 (Power On State):
+         * 0=off, 1=on, 2=last (restore)
+         * Type: enum8 (0x30) — different from child lock which is bool (0x10).
+         * Confirmed from ZHA zigpy discussion #823 full TS011F attr map. */
         static uint8_t attr_val_mem;
         static esp_zb_zcl_attribute_t attr_field_mem;
         if      (strcmp(val.val.s, "off")     == 0) attr_val_mem = 0;
         else if (strcmp(val.val.s, "on")      == 0) attr_val_mem = 1;
         else if (strcmp(val.val.s, "restore") == 0) attr_val_mem = 2;
         else { ESP_LOGW(TAG, "Unknown power memory: %s", val.val.s); return ESP_OK; }
-        attr_field_mem.id                  = 0xD010;  /* powerOnBehavior */
-        attr_field_mem.data.type           = ESP_ZB_ZCL_ATTR_TYPE_U8;
+        attr_field_mem.id                  = 0x8002;
+        attr_field_mem.data.type           = ESP_ZB_ZCL_ATTR_TYPE_8BIT_ENUM;  /* 0x30 */
         attr_field_mem.data.size           = sizeof(uint8_t);
         attr_field_mem.data.value          = &attr_val_mem;
         esp_zb_zcl_write_attr_cmd_t wcmd = {
@@ -385,14 +385,14 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
             .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
             .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
             .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-            .clusterID    = 0xE001,  /* manuSpecificTuya_3 */
+            .clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF,
             .attr_number  = 1,
             .attr_field   = &attr_field_mem,
         };
         esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_write_attr_cmd_req(&wcmd);
         esp_zb_lock_release();
-        ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory → %s (raw=%d) [cluster=0xE001 attr=0xD010]",
+        ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory → %s (raw=%d) [cluster=0x0006 attr=0x8002 type=enum8]",
                  short_addr, endpoint, val.val.s, attr_val_mem);
         esp_rmaker_param_update_and_report(param, val);
         return ESP_OK;
@@ -402,10 +402,10 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         uint16_t short_addr = (uint16_t)(private_data >> 16);
         uint8_t  endpoint   = (uint8_t)(private_data);
-        /* cluster 0xE001 (manuSpecificTuya_3), attr 0xD030:
-         * 0=off, 1=off/on, 2=on/off
-         * 0x0006/0x8001 (tuyaBacklightMode) was tried and NACKed (0x8D).
-         * Trying 0xE001/0xD030 as this device uses manuSpecificTuya_3 for settings. */
+        /* cluster 0x0006 (genOnOff), attr 0x8001 (Backlight Mode):
+         * 0=off, 1=mode1 (off/on), 2=mode2 (on/off)
+         * Type: enum8 (0x30) — same cluster as child lock (0x8000) which uses bool.
+         * Confirmed from ZHA zigpy discussion #823 full TS011F attr map. */
         static uint8_t attr_val_ind;
         static esp_zb_zcl_attribute_t attr_field_ind;
         if      (strcmp(val.val.s, "off")    == 0) attr_val_ind = 0;
@@ -413,8 +413,8 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         else if (strcmp(val.val.s, "on/off") == 0) attr_val_ind = 2;
         else if (strcmp(val.val.s, "on")     == 0) attr_val_ind = 2;
         else { ESP_LOGW(TAG, "Unknown indicator mode: %s", val.val.s); return ESP_OK; }
-        attr_field_ind.id                  = 0xD030;
-        attr_field_ind.data.type           = ESP_ZB_ZCL_ATTR_TYPE_U8;
+        attr_field_ind.id                  = 0x8001;
+        attr_field_ind.data.type           = ESP_ZB_ZCL_ATTR_TYPE_8BIT_ENUM;  /* 0x30 */
         attr_field_ind.data.size           = sizeof(uint8_t);
         attr_field_ind.data.value          = &attr_val_ind;
         esp_zb_zcl_write_attr_cmd_t wcmd = {
@@ -423,14 +423,14 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
             .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
             .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
             .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-            .clusterID    = 0xE001,
+            .clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF,
             .attr_number  = 1,
             .attr_field   = &attr_field_ind,
         };
         esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_write_attr_cmd_req(&wcmd);
         esp_zb_lock_release();
-        ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode → %s (raw=%d) [cluster=0xE001 attr=0xD030]",
+        ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode → %s (raw=%d) [cluster=0x0006 attr=0x8001 type=enum8]",
                  short_addr, endpoint, val.val.s, attr_val_ind);
         esp_rmaker_param_update_and_report(param, val);
         return ESP_OK;
@@ -624,7 +624,7 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 PROP_FLAG_READ | PROP_FLAG_WRITE);
             esp_rmaker_param_add_ui_type(pr, ESP_RMAKER_UI_TRIGGER);
             esp_rmaker_device_add_param(device, pr);
-            /* Power outage memory — cluster 0xe001 attr 0xd010 */
+            /* Power outage memory — cluster 0x0006 attr 0x8002 (enum8) */
             esp_rmaker_param_t *pmem = esp_rmaker_param_create(
                 "Power Outage Memory", NULL,
                 esp_rmaker_str("off"), PROP_FLAG_READ | PROP_FLAG_WRITE);
@@ -632,20 +632,26 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
             esp_rmaker_param_add_valid_str_list(pmem, mem_list, 3);
             esp_rmaker_param_add_ui_type(pmem, ESP_RMAKER_UI_DROPDOWN);
             esp_rmaker_device_add_param(device, pmem);
-            /* Indicator LED mode — cluster 0xe001 attr 0xd030 */
+            /* Indicator LED mode — cluster 0x0006 attr 0x8001 (enum8) */
             esp_rmaker_param_t *pind = esp_rmaker_param_create(
                 "Indicator Mode", NULL,
                 esp_rmaker_str("off/on"), PROP_FLAG_READ | PROP_FLAG_WRITE);
-            static const char *ind_list[] = {"off", "off/on", "on/off", "on"};
-            esp_rmaker_param_add_valid_str_list(pind, ind_list, 4);
+            static const char *ind_list[] = {"off", "off/on", "on/off"};
+            esp_rmaker_param_add_valid_str_list(pind, ind_list, 3);
             esp_rmaker_param_add_ui_type(pind, ESP_RMAKER_UI_DROPDOWN);
             esp_rmaker_device_add_param(device, pind);
-            /* Child lock — cluster 0xe001 attr 0xd020 */
+            /* Child lock — cluster 0x0006 attr 0x8000 (bool) */
             esp_rmaker_param_t *plock = esp_rmaker_param_create(
                 "Child Lock", NULL,
                 esp_rmaker_bool(false), PROP_FLAG_READ | PROP_FLAG_WRITE);
             esp_rmaker_param_add_ui_type(plock, ESP_RMAKER_UI_TOGGLE);
             esp_rmaker_device_add_param(device, plock);
+            /* Over Current Alarm — cluster 0x0006 attr 0x8003 (bool, read-only) */
+            esp_rmaker_param_t *poc = esp_rmaker_param_create(
+                "Overcurrent Alarm", NULL,
+                esp_rmaker_bool(false), PROP_FLAG_READ);
+            esp_rmaker_param_add_ui_type(poc, ESP_RMAKER_UI_TOGGLE);
+            esp_rmaker_device_add_param(device, poc);
         }
         break;
 

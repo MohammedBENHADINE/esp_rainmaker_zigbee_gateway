@@ -449,15 +449,15 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
             basic_req.attr_field   = basic_attrs;
             esp_zb_zcl_read_attr_cmd_req(&basic_req);
         }
-        /* Read cluster 0xe001 plug settings: power_outage(0xd010), child_lock(0xd020), indicator(0xd030) */
+        /* Read genOnOff plug settings: indicator(0x8001), power_outage(0x8002), overcurrent(0x8003) */
         {
-            static uint16_t plug_attrs[] = {0xd010, 0xd020, 0xd030};
+            static uint16_t plug_attrs[] = {0x8001, 0x8002, 0x8003};
             esp_zb_zcl_read_attr_cmd_t plug_req = {0};
             plug_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
             plug_req.zcl_basic_cmd.dst_endpoint          = endpoint;
             plug_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
             plug_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-            plug_req.clusterID    = 0xe001;
+            plug_req.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
             plug_req.attr_number  = 3;
             plug_req.attr_field   = plug_attrs;
             esp_zb_zcl_read_attr_cmd_req(&plug_req);
@@ -552,22 +552,24 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             esp_app_rainmaker_update_onoff(src_addr, src_ep, state);
         }
 
-        /* cluster 0xe001 plug settings */
-        else if (cluster == 0xe001) {
+        /* genOnOff (0x0006) Tuya-specific plug settings */
+        else if (cluster == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF &&
+                 (var->attribute.id == 0x8001 || var->attribute.id == 0x8002 ||
+                  var->attribute.id == 0x8003)) {
             uint8_t raw = *(uint8_t *)var->attribute.data.value;
-            if (var->attribute.id == 0xd010) {
+            if (var->attribute.id == 0x8001) {
+                static const char *ind[] = {"off", "off/on", "on/off"};
+                const char *s = (raw <= 2) ? ind[raw] : "off/on";
+                ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode: %s (raw=%d)", src_addr, src_ep, s, raw);
+                esp_app_rainmaker_update_plug_setting(src_addr, src_ep, "Indicator Mode", s);
+            } else if (var->attribute.id == 0x8002) {
                 static const char *mem[] = {"off", "on", "restore"};
                 const char *s = (raw <= 2) ? mem[raw] : "off";
-                ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory: %s", src_addr, src_ep, s);
+                ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory: %s (raw=%d)", src_addr, src_ep, s, raw);
                 esp_app_rainmaker_update_plug_setting(src_addr, src_ep, "Power Outage Memory", s);
-            } else if (var->attribute.id == 0xd020) {
-                ESP_LOGI(TAG, "[0x%04X EP%d] Child Lock: %s", src_addr, src_ep, raw ? "LOCK" : "UNLOCK");
-                esp_app_rainmaker_update_plug_bool(src_addr, src_ep, "Child Lock", raw != 0);
-            } else if (var->attribute.id == 0xd030) {
-                static const char *ind[] = {"off", "off/on", "on/off", "on"};
-                const char *s = (raw <= 3) ? ind[raw] : "off/on";
-                ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode: %s", src_addr, src_ep, s);
-                esp_app_rainmaker_update_plug_setting(src_addr, src_ep, "Indicator Mode", s);
+            } else if (var->attribute.id == 0x8003) {
+                ESP_LOGI(TAG, "[0x%04X EP%d] Overcurrent Alarm: %s", src_addr, src_ep, raw ? "ALARM" : "OK");
+                esp_app_rainmaker_update_plug_bool(src_addr, src_ep, "Overcurrent Alarm", raw != 0);
             }
         }
 

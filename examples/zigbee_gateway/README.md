@@ -1025,6 +1025,7 @@ TODO
     Possible workaround: gateway-side keep_time timer (start on motion=true, suppress motion=false until timer expires)
     Device-specific firmware limitation — may be a different hardware variant than Z2M tested
 
+— Keep last values in NVS specially the params to stay in sync with the sensors.
 
 ---
 
