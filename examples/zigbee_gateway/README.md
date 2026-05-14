@@ -1027,6 +1027,9 @@ TODO
 
 — Keep last values in NVS specially the params to stay in sync with the sensors.
 
+check indepth data history : https://dashboard.rainmaker.espressif.com/home/nodes/
+
+
 ---
 
 *Gateway implementation: ESP32-S3 + ESP32-H2 RCP · ESP-IDF v5.5.4 · esp-zigbee-lib v1.6.0 · ESP RainMaker*
