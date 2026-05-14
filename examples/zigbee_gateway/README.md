@@ -1013,6 +1013,19 @@ ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID   // 0x0100
 | 🟡 Medium | Tuya keep_time/sensitivity confirmed unreliable | Device firmware rejects writes on some models |
 | 🟡 Low | zone_id 0xFF cosmetic | Non-compliant Tuya firmware; no functional impact |
 
+
+TODO 
+
+— PIR Keep Time / Sensitivity writes not effective : 
+
+    ZCL write to 0x0500 attr 0xF001 (keep_time) and 0x0013 (sensitivity) ACK correctly and read-back confirms value stored
+    But device firmware ignores stored values for actual behavior
+    Tested: ZM35HQ_attr approach (Z2M standard)
+    Untested alternatives: ZB003X enum mapping (0=0s, 1=30s, 2=60s, 3=120s), software-side timeout
+    Possible workaround: gateway-side keep_time timer (start on motion=true, suppress motion=false until timer expires)
+    Device-specific firmware limitation — may be a different hardware variant than Z2M tested
+
+
 ---
 
 *Gateway implementation: ESP32-S3 + ESP32-H2 RCP · ESP-IDF v5.5.4 · esp-zigbee-lib v1.6.0 · ESP RainMaker*

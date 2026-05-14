@@ -116,10 +116,10 @@ static esp_err_t zb_ias_zone_status_change_handler(const esp_zb_zcl_ias_zone_sta
     ESP_LOGI(TAG, "Received IAS zone status: 0x%x, zone id: 0x%x", message->zone_status, message->zone_id);
     uint16_t src_addr = message->info.src_address.u.short_addr;
     uint8_t  src_ep   = message->info.src_endpoint;
-    /* Device is awake — flush any pending commands first */
-    esp_app_rainmaker_flush_pending_dps(src_addr, src_ep);
-    /* bit 0 of zone_status = alarm1 (motion or open) */
-    esp_app_rainmaker_update_ias_param(src_addr, src_ep, (message->zone_status & 0x1));
+    bool alarm_active = (message->zone_status & 0x1) != 0;
+    /* Device is awake — flush any pending ZCL writes */
+    esp_app_rainmaker_flush_pending_writes(src_addr, src_ep);
+    esp_app_rainmaker_update_ias_param(src_addr, src_ep, alarm_active);
     return ESP_OK;
 }
 
@@ -173,8 +173,8 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
     uint8_t  src_ep    = message->src_endpoint;
     uint16_t cluster   = message->cluster;
     uint16_t attr_id   = message->attribute.id;
-    /* Device is awake — flush any pending commands */
-    esp_app_rainmaker_flush_pending_dps(src_addr, src_ep);
+    /* Device is awake — flush any pending ZCL writes */
+    esp_app_rainmaker_flush_pending_writes(src_addr, src_ep);
     void    *val       = message->attribute.data.value;
 
     if (!val) return ESP_OK;
@@ -473,6 +473,21 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
     case ZB_DEVICE_TYPE_PIR_LUX:
         esp_zigbee_write_ias_cie_address(short_addr, endpoint);
         esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_PIR_LUX, short_addr, endpoint);
+        /* Read current sensitivity (attr 0x0013) and keep_time (attr 0xF001)
+         * from cluster 0x0500 so RainMaker shows correct values on join.
+         * Z2M confirmed: these are ZCL attrs on ssIasZone, not Tuya DPs. */
+        {
+            static uint16_t pir_attrs[] = {0x0013, 0xF001};
+            esp_zb_zcl_read_attr_cmd_t pir_req = {0};
+            pir_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+            pir_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+            pir_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+            pir_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            pir_req.clusterID    = ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE;
+            pir_req.attr_number  = 2;
+            pir_req.attr_field   = pir_attrs;
+            esp_zb_zcl_read_attr_cmd_req(&pir_req);
+        }
         break;
 
     case ZB_DEVICE_TYPE_TEMP_HUMIDITY:
@@ -653,6 +668,30 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             }
         }
 
+        /* PIR sensitivity (cluster 0x0500, attr 0x0013 = currentZoneSensitivityLevel)
+         * Values: 0=low, 1=medium, 2=high — confirmed by Z2M ZM35HQ_attr converter */
+        else if (cluster == ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE &&
+                 var->attribute.id == 0x0013) {
+            uint8_t raw = *(uint8_t *)var->attribute.data.value;
+            static const char *sens[] = {"Low", "Medium", "High"};
+            const char *str = (raw <= 2) ? sens[raw] : "?";
+            ESP_LOGI(TAG, "[0x%04X EP%d] Sensitivity read-back: %s (%d) ← verify write applied",
+                     src_addr, src_ep, str, raw);
+            esp_app_rainmaker_update_sensitivity(src_addr, src_ep, raw);
+        }
+
+        /* PIR keep time (cluster 0x0500, attr 0xF001 — manufacturer specific)
+         * Values: 0=30s, 1=60s, 2=120s — confirmed by Z2M ZM35HQ_attr converter */
+        else if (cluster == ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE &&
+                 var->attribute.id == 0xF001) {
+            uint8_t raw = *(uint8_t *)var->attribute.data.value;
+            static const uint16_t times[] = {30, 60, 120};
+            uint16_t t = (raw <= 2) ? times[raw] : 0;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Keep Time read-back: %ds (%d) ← verify write applied",
+                     src_addr, src_ep, t, raw);
+            esp_app_rainmaker_update_keeptime(src_addr, src_ep, raw);
+        }
+
         var = var->next;
     }
     return ESP_OK;
@@ -673,12 +712,12 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
  *   0x04 ENUM    — 1 byte
  *   0x05 BITMAP  — variable
  *
- * PIR+LUX sensor DPs:
- *   DP1  (BOOL)  — motion
- *   DP4  (VALUE) — battery %  (0-100)
- *   DP9  (ENUM)  — sensitivity  (0=low,1=medium,2=high)
- *   DP10 (ENUM)  — keep_time   (0=10s,1=30s,2=60s,3=120s)
- *   DP12 (VALUE) — illuminance (raw lux, no log10 needed)
+ * PIR+LUX sensor DPs (read-only — device pushes state, writes use ZCL attrs on 0x0500):
+ *   DP1  (BOOL)  — motion (read-only, also via IAS zone status)
+ *   DP4  (VALUE) — battery %  (0-100, read-only)
+ *   DP9  (ENUM)  — sensitivity echo: 0=low, 1=medium, 2=high (write via ZCL 0x0500 attr 0x0013)
+ *   DP10 (ENUM)  — keep_time echo:   0=30s, 1=60s, 2=120s   (write via ZCL 0x0500 attr 0xF001)
+ *   DP12 (VALUE) — illuminance (raw lux, read-only)
  * ----------------------------------------------------------------------- */
 
 #define TUYA_DP_TYPE_BOOL    0x01
@@ -693,9 +732,29 @@ static esp_err_t tuya_dp_handler(const esp_zb_zcl_custom_cluster_command_message
 
     uint16_t src_addr = message->info.src_address.u.short_addr;
     uint8_t  src_ep   = message->info.src_endpoint;
+    uint8_t  cmd_id   = message->info.command.id;
 
-    /* Device is awake — flush any pending commands before processing */
-    esp_app_rainmaker_flush_pending_dps(src_addr, src_ep);
+    /* Device is awake — Tuya 0xEF00 frames are read-only state reports.
+     * Sensitivity and keep_time are written via ZCL attrs on cluster 0x0500.
+     * Flush any pending ZCL writes now that the device is active. */
+    esp_app_rainmaker_flush_pending_writes(src_addr, src_ep);
+
+    /* Tuya 0xEF00 command IDs:
+     *   0x00 dataRequest   — gateway → device (we send this)
+     *   0x01 dataResponse  — device confirms a setting we wrote (ack)
+     *   0x02 dataReport    — device pushes unsolicited data (sensors, battery)
+     *   0x06 dataQueryReq  — gateway requests all DPs (we could send this)
+     */
+    const char *cmd_name;
+    switch (cmd_id) {
+    case 0x00: cmd_name = "dataRequest";  break;
+    case 0x01: cmd_name = "dataResponse"; break;
+    case 0x02: cmd_name = "dataReport";   break;
+    case 0x06: cmd_name = "dataQuery";    break;
+    default:   cmd_name = "unknown";      break;
+    }
+    ESP_LOGI(TAG, "[0x%04X EP%d] Tuya 0xEF00 cmd_id=0x%02X (%s) size=%d",
+             src_addr, src_ep, cmd_id, cmd_name, message->data.size);
 
     const uint8_t *buf  = (const uint8_t *)message->data.value;
     uint16_t       size = message->data.size;
@@ -727,8 +786,16 @@ static esp_err_t tuya_dp_handler(const esp_zb_zcl_custom_cluster_command_message
             val32 = dp_val[0];
         }
 
-        ESP_LOGD(TAG, "[0x%04X EP%d] Tuya DP%d type=0x%02X len=%d val=%lu",
-                 src_addr, src_ep, dp_id, dp_type, dp_len, (unsigned long)val32);
+        /* For dataResponse (cmd_id=0x01): device is confirming a setting we wrote.
+         * Log it prominently so we can verify the value was accepted. */
+        if (cmd_id == 0x01) {
+            ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP%d CONFIRMED by device (type=0x%02X val=%lu)",
+                     src_addr, src_ep, dp_id, dp_type, (unsigned long)val32);
+            /* Fall through to same switch to update RainMaker with confirmed value */
+        } else {
+            ESP_LOGD(TAG, "[0x%04X EP%d] Tuya DP%d type=0x%02X len=%d val=%lu",
+                     src_addr, src_ep, dp_id, dp_type, dp_len, (unsigned long)val32);
+        }
 
         switch (dp_id) {
         case 1:  /* Motion — BOOL — handled by IAS zone handler, suppress here */
@@ -753,30 +820,63 @@ static esp_err_t tuya_dp_handler(const esp_zb_zcl_custom_cluster_command_message
             }
             break;
 
-        case 9:  /* Sensitivity — ENUM (0=low,1=medium,2=high) */
+        case 9:  /* Sensitivity — ENUM (0=low,1=medium,2=high)
+                  * Device pushes current state via 0xEF00 — read-only from our side.
+                  * Writes go via ZCL attr 0x0013 on cluster 0x0500. */
             if (dp_type == TUYA_DP_TYPE_ENUM) {
                 static const char *sens[] = {"low", "medium", "high"};
-                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP9 Sensitivity: %s (%d)",
-                         src_addr, src_ep, (dp_val[0] <= 2) ? sens[dp_val[0]] : "?", dp_val[0]);
+                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP9 Sensitivity echo: %s (%d)%s",
+                         src_addr, src_ep, (dp_val[0] <= 2) ? sens[dp_val[0]] : "?", dp_val[0],
+                         (cmd_id == 0x01) ? " [CONFIRMED]" : "");
                 esp_app_rainmaker_update_sensitivity(src_addr, src_ep, dp_val[0]);
             }
             break;
 
-        case 10: /* Keep time — ENUM (0=10s,1=30s,2=60s,3=120s) */
+        case 10: /* Keep time — ENUM (0=30s,1=60s,2=120s)
+                  * Device pushes current state via 0xEF00 — read-only from our side.
+                  * Writes go via ZCL attr 0xF001 on cluster 0x0500. */
             if (dp_type == TUYA_DP_TYPE_ENUM) {
-                static const uint16_t times[] = {10, 30, 60, 120};
-                uint16_t t = (dp_val[0] <= 3) ? times[dp_val[0]] : 0;
-                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP10 Keep time: %ds (%d)",
-                         src_addr, src_ep, t, dp_val[0]);
+                static const uint16_t times[] = {30, 60, 120};
+                uint16_t t = (dp_val[0] <= 2) ? times[dp_val[0]] : 0;
+                ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP10 Keep time echo: %ds (%d)%s",
+                         src_addr, src_ep, t, dp_val[0],
+                         (cmd_id == 0x01) ? " [CONFIRMED]" : "");
                 esp_app_rainmaker_update_keeptime(src_addr, src_ep, dp_val[0]);
             }
             break;
 
         default:
-            ESP_LOGD(TAG, "[0x%04X EP%d] Tuya DP%d unhandled (type=0x%02X len=%d)",
-                     src_addr, src_ep, dp_id, dp_type, dp_len);
+            ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP%d unhandled (cmd=0x%02X type=0x%02X len=%d val=%lu)",
+                     src_addr, src_ep, dp_id, cmd_id, dp_type, dp_len, (unsigned long)val32);
             break;
         }
+    }
+    return ESP_OK;
+}
+
+/* -----------------------------------------------------------------------
+ * Write attribute response handler — confirms 0xe001 plug setting writes
+ * --------------------------------------------------------------------- */
+
+static esp_err_t zb_write_attr_resp_handler(const esp_zb_zcl_cmd_write_attr_resp_message_t *message)
+{
+    if (!message) return ESP_OK;
+
+    uint16_t src_addr = message->info.src_address.u.short_addr;
+    uint8_t  src_ep   = message->info.src_endpoint;
+    uint16_t cluster  = message->info.cluster;
+
+    /* Walk the variable list — one entry per attribute written */
+    esp_zb_zcl_write_attr_resp_variable_t *var = message->variables;
+    while (var) {
+        if (var->status == ESP_ZB_ZCL_STATUS_SUCCESS) {
+            ESP_LOGI(TAG, "[0x%04X EP%d] Write attr ACK  cluster=0x%04X attr=0x%04X — OK",
+                     src_addr, src_ep, cluster, var->attribute_id);
+        } else {
+            ESP_LOGW(TAG, "[0x%04X EP%d] Write attr NACK cluster=0x%04X attr=0x%04X — status=0x%02X",
+                     src_addr, src_ep, cluster, var->attribute_id, var->status);
+        }
+        var = var->next;
     }
     return ESP_OK;
 }
@@ -800,6 +900,10 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
     case ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID:
         ret = zb_read_attr_resp_handler(
                   (esp_zb_zcl_cmd_read_attr_resp_message_t *)message);
+        break;
+    case ESP_ZB_CORE_CMD_WRITE_ATTR_RESP_CB_ID:
+        ret = zb_write_attr_resp_handler(
+                  (esp_zb_zcl_cmd_write_attr_resp_message_t *)message);
         break;
     case ESP_ZB_CORE_CMD_CUSTOM_CLUSTER_REQ_CB_ID:
         ret = tuya_dp_handler(

@@ -65,15 +65,16 @@ esp_err_t esp_app_rainmaker_update_humidity(uint16_t short_address,
                                              uint8_t  endpoint,
                                              float    percent);
 
-/* Send a Tuya DP command to a device via 0xEF00 cluster.
- * For sleepy devices the command is queued and sent on next wake. */
-esp_err_t esp_app_rainmaker_send_tuya_dp(uint16_t short_address, uint8_t endpoint,
-                                          uint8_t dp_id, uint8_t dp_type,
-                                          const uint8_t *value, uint16_t value_len);
+/* Queue a ZCL write attribute for a sleepy device — sent on next device wake.
+ * Same pattern as Z2M sendWhen:'active'. Last-write-wins per attr_id. */
+esp_err_t esp_app_rainmaker_queue_zcl_write(uint16_t short_address, uint8_t endpoint,
+                                             uint16_t cluster_id, uint16_t attr_id,
+                                             uint8_t attr_type,
+                                             const uint8_t *value, uint8_t value_len);
 
-/* Flush all pending DP commands for a device — call when any frame is
- * received from the device (it is awake at that moment). */
-esp_err_t esp_app_rainmaker_flush_pending_dps(uint16_t short_address, uint8_t endpoint);
+/* Flush all pending ZCL writes for a device — call when any frame arrives
+ * from the device (it is awake at that moment). */
+esp_err_t esp_app_rainmaker_flush_pending_writes(uint16_t short_address, uint8_t endpoint);
 
 /* Update sensitivity param in RainMaker (0=low,1=medium,2=high) */
 esp_err_t esp_app_rainmaker_update_sensitivity(uint16_t short_address, uint8_t endpoint,

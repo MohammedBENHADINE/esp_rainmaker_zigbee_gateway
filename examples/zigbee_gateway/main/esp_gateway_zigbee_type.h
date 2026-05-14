@@ -39,14 +39,18 @@ typedef struct device_params_s {
     uint8_t  retry_count;  /* simple_desc retry counter */
 } device_params_t;
 
-/* Pending Tuya DP command — queued until device wakes up */
-typedef struct tuya_pending_dp_s {
-    uint8_t  dp_id;
-    uint8_t  dp_type;
-    uint8_t  value[8];    /* max DP value size needed */
+/* Pending ZCL write attribute command — queued until device wakes up.
+ * Used for sleepy devices (PIR, door sensor) where writes must be deferred
+ * to a moment when the device is actively transmitting (sendWhen: 'active').
+ * Same pattern as Z2M's ZM35HQ_attr toZigbee converter. */
+typedef struct pending_zcl_write_s {
+    uint16_t cluster_id;
+    uint16_t attr_id;
+    uint8_t  attr_type;
+    uint8_t  value[8];
     uint8_t  value_len;
-    struct tuya_pending_dp_s *next;
-} tuya_pending_dp_t;
+    struct pending_zcl_write_s *next;
+} pending_zcl_write_t;
 
 /* Electrical measurement scaling factors (read from device on join) */
 typedef struct {
@@ -63,8 +67,8 @@ typedef struct esp_rainmaker_gateway_end_device_list_s {
     uint16_t                          device_type;
     device_params_t                   zigbee_info;
     bool                              attribute_value;
-    tuya_pending_dp_t                *pending_dps;
-    elec_scaling_t                    elec_scale;   /* for smart plugs */
-    esp_timer_handle_t                poll_timer;   /* NULL = not polling */
+    pending_zcl_write_t              *pending_writes;  /* queued ZCL writes, sent on next wake */
+    elec_scaling_t                    elec_scale;      /* for smart plugs */
+    esp_timer_handle_t                poll_timer;      /* NULL = not polling */
     struct esp_rainmaker_gateway_end_device_list_s *next;
 } esp_rainmaker_gateway_joining_device_list_t;

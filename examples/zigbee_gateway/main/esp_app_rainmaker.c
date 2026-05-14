@@ -18,6 +18,8 @@
 #include <iot_button.h>
 #include <esp_rmaker_utils.h>
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <esp_rmaker_standard_types.h>
 #include <esp_rmaker_standard_params.h>
 #include <esp_rmaker_standard_devices.h>
@@ -289,28 +291,40 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         return ESP_OK;
     }
 
-    if (strcmp(param_name, PARAM_SENSITIVITY) == 0 ||
-        strcmp(param_name, PARAM_KEEP_TIME)   == 0) {
+    if (strcmp(param_name, PARAM_SENSITIVITY) == 0) {
+        /* Sensitivity → ZCL write attr cluster 0x0500, attr 0x0013
+         * (currentZoneSensitivityLevel): 0=low, 1=medium, 2=high
+         * Queued and sent on next device wake — Z2M uses sendWhen:'active'. */
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         uint16_t short_addr = (uint16_t)(private_data >> 16);
         uint8_t  endpoint   = (uint8_t)(private_data);
-        uint8_t  dp_id      = (strcmp(param_name, PARAM_SENSITIVITY) == 0) ? 9 : 10;
-        uint8_t  dp_val     = 0;
+        uint8_t  val_raw;
+        if      (strcmp(val.val.s, "Low")    == 0) val_raw = 0;
+        else if (strcmp(val.val.s, "Medium") == 0) val_raw = 1;
+        else if (strcmp(val.val.s, "High")   == 0) val_raw = 2;
+        else { ESP_LOGW(TAG, "Unknown sensitivity: %s", val.val.s); return ESP_OK; }
+        esp_app_rainmaker_queue_zcl_write(short_addr, endpoint,
+            ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE, 0x0013,
+            ESP_ZB_ZCL_ATTR_TYPE_U8, &val_raw, 1);
+        esp_rmaker_param_update_and_report(param, val);
+        return ESP_OK;
+    }
 
-        if (strcmp(param_name, PARAM_SENSITIVITY) == 0) {
-            if      (strcmp(val.val.s, "Low")    == 0) dp_val = 0;
-            else if (strcmp(val.val.s, "Medium") == 0) dp_val = 1;
-            else if (strcmp(val.val.s, "High")   == 0) dp_val = 2;
-            else { ESP_LOGW(TAG, "Unknown sensitivity: %s", val.val.s); return ESP_OK; }
-        } else {
-            if      (strcmp(val.val.s, "30s")  == 0) dp_val = 1;
-            else if (strcmp(val.val.s, "60s")  == 0) dp_val = 2;
-            else if (strcmp(val.val.s, "120s") == 0) dp_val = 3;
-            else { ESP_LOGW(TAG, "Unknown keep time: %s", val.val.s); return ESP_OK; }
-        }
-
-        esp_app_rainmaker_send_tuya_dp(short_addr, endpoint, dp_id,
-                                       0x04 /* ENUM */, &dp_val, 1);
+    if (strcmp(param_name, PARAM_KEEP_TIME) == 0) {
+        /* Keep time → ZCL write attr cluster 0x0500, attr 0xF001:
+         * 0=30s, 1=60s, 2=120s
+         * Queued and sent on next device wake — Z2M uses sendWhen:'active'. */
+        uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
+        uint16_t short_addr = (uint16_t)(private_data >> 16);
+        uint8_t  endpoint   = (uint8_t)(private_data);
+        uint8_t  val_raw;
+        if      (strcmp(val.val.s, "30s")  == 0) val_raw = 0;
+        else if (strcmp(val.val.s, "60s")  == 0) val_raw = 1;
+        else if (strcmp(val.val.s, "120s") == 0) val_raw = 2;
+        else { ESP_LOGW(TAG, "Unknown keep time: %s", val.val.s); return ESP_OK; }
+        esp_app_rainmaker_queue_zcl_write(short_addr, endpoint,
+            ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE, 0xF001,
+            ESP_ZB_ZCL_ATTR_TYPE_U8, &val_raw, 1);
         esp_rmaker_param_update_and_report(param, val);
         return ESP_OK;
     }
@@ -351,29 +365,35 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         uint16_t short_addr = (uint16_t)(private_data >> 16);
         uint8_t  endpoint   = (uint8_t)(private_data);
-        /* cluster 0xe001 (manuSpecificTuya_3), attr 0xd010: 0=off, 1=on, 2=restore */
+        /* cluster 0xE001 (manuSpecificTuya_3), attr 0xD010 (powerOnBehavior):
+         * 0=off, 1=on, 2=restore
+         * Z2M writes powerOnBehavior to manuSpecificTuya_3 for TS011F_plug_3
+         * (confirmed from Z2M debug log issue #6140 and device database entry). */
         static uint8_t attr_val_mem;
+        static esp_zb_zcl_attribute_t attr_field_mem;
         if      (strcmp(val.val.s, "off")     == 0) attr_val_mem = 0;
         else if (strcmp(val.val.s, "on")      == 0) attr_val_mem = 1;
         else if (strcmp(val.val.s, "restore") == 0) attr_val_mem = 2;
         else { ESP_LOGW(TAG, "Unknown power memory: %s", val.val.s); return ESP_OK; }
-        esp_zb_zcl_attribute_t attr_field = {
-            0xd010, {ESP_ZB_ZCL_ATTR_TYPE_U8, sizeof(uint8_t), &attr_val_mem}
-        };
+        attr_field_mem.id                  = 0xD010;  /* powerOnBehavior */
+        attr_field_mem.data.type           = ESP_ZB_ZCL_ATTR_TYPE_U8;
+        attr_field_mem.data.size           = sizeof(uint8_t);
+        attr_field_mem.data.value          = &attr_val_mem;
         esp_zb_zcl_write_attr_cmd_t wcmd = {
             .zcl_basic_cmd.dst_addr_u.addr_short = short_addr,
             .zcl_basic_cmd.dst_endpoint          = endpoint,
             .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
             .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
             .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-            .clusterID    = 0xe001,
+            .clusterID    = 0xE001,  /* manuSpecificTuya_3 */
             .attr_number  = 1,
-            .attr_field   = &attr_field,
+            .attr_field   = &attr_field_mem,
         };
         esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_write_attr_cmd_req(&wcmd);
         esp_zb_lock_release();
-        ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory → %s (raw=%d)", short_addr, endpoint, val.val.s, attr_val_mem);
+        ESP_LOGI(TAG, "[0x%04X EP%d] Power Outage Memory → %s (raw=%d) [cluster=0xE001 attr=0xD010]",
+                 short_addr, endpoint, val.val.s, attr_val_mem);
         esp_rmaker_param_update_and_report(param, val);
         return ESP_OK;
     }
@@ -382,30 +402,36 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         uint16_t short_addr = (uint16_t)(private_data >> 16);
         uint8_t  endpoint   = (uint8_t)(private_data);
-        /* cluster 0xe001, attr 0xd030: 0=off, 1=off/on, 2=on/off, 3=on */
+        /* cluster 0xE001 (manuSpecificTuya_3), attr 0xD030:
+         * 0=off, 1=off/on, 2=on/off
+         * 0x0006/0x8001 (tuyaBacklightMode) was tried and NACKed (0x8D).
+         * Trying 0xE001/0xD030 as this device uses manuSpecificTuya_3 for settings. */
         static uint8_t attr_val_ind;
+        static esp_zb_zcl_attribute_t attr_field_ind;
         if      (strcmp(val.val.s, "off")    == 0) attr_val_ind = 0;
         else if (strcmp(val.val.s, "off/on") == 0) attr_val_ind = 1;
         else if (strcmp(val.val.s, "on/off") == 0) attr_val_ind = 2;
-        else if (strcmp(val.val.s, "on")     == 0) attr_val_ind = 3;
+        else if (strcmp(val.val.s, "on")     == 0) attr_val_ind = 2;
         else { ESP_LOGW(TAG, "Unknown indicator mode: %s", val.val.s); return ESP_OK; }
-        esp_zb_zcl_attribute_t attr_field = {
-            0xd030, {ESP_ZB_ZCL_ATTR_TYPE_U8, sizeof(uint8_t), &attr_val_ind}
-        };
+        attr_field_ind.id                  = 0xD030;
+        attr_field_ind.data.type           = ESP_ZB_ZCL_ATTR_TYPE_U8;
+        attr_field_ind.data.size           = sizeof(uint8_t);
+        attr_field_ind.data.value          = &attr_val_ind;
         esp_zb_zcl_write_attr_cmd_t wcmd = {
             .zcl_basic_cmd.dst_addr_u.addr_short = short_addr,
             .zcl_basic_cmd.dst_endpoint          = endpoint,
             .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
             .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
             .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-            .clusterID    = 0xe001,
+            .clusterID    = 0xE001,
             .attr_number  = 1,
-            .attr_field   = &attr_field,
+            .attr_field   = &attr_field_ind,
         };
         esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_write_attr_cmd_req(&wcmd);
         esp_zb_lock_release();
-        ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode → %s (raw=%d)", short_addr, endpoint, val.val.s, attr_val_ind);
+        ESP_LOGI(TAG, "[0x%04X EP%d] Indicator Mode → %s (raw=%d) [cluster=0xE001 attr=0xD030]",
+                 short_addr, endpoint, val.val.s, attr_val_ind);
         esp_rmaker_param_update_and_report(param, val);
         return ESP_OK;
     }
@@ -414,26 +440,31 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         uint16_t short_addr = (uint16_t)(private_data >> 16);
         uint8_t  endpoint   = (uint8_t)(private_data);
-        /* cluster 0xe001, attr 0xd020: 0=unlock, 1=lock */
+        /* cluster 0x0006 (genOnOff), attr 0x8000: 0=unlock, 1=lock (bool)
+         * Confirmed by Tasmota sniffer on TS011F (Tasmota discussion #14727)
+         * and Tuya developer docs for TS011F smart plug cluster. */
         static uint8_t attr_val_lock;
+        static esp_zb_zcl_attribute_t attr_field_lock;
         attr_val_lock = val.val.b ? 1 : 0;
-        esp_zb_zcl_attribute_t attr_field = {
-            0xd020, {ESP_ZB_ZCL_ATTR_TYPE_U8, sizeof(uint8_t), &attr_val_lock}
-        };
+        attr_field_lock.id                  = 0x8000;  /* child lock / tuyaChildLock */
+        attr_field_lock.data.type           = ESP_ZB_ZCL_ATTR_TYPE_BOOL;
+        attr_field_lock.data.size           = sizeof(uint8_t);
+        attr_field_lock.data.value          = &attr_val_lock;
         esp_zb_zcl_write_attr_cmd_t wcmd = {
             .zcl_basic_cmd.dst_addr_u.addr_short = short_addr,
             .zcl_basic_cmd.dst_endpoint          = endpoint,
             .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
             .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
             .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-            .clusterID    = 0xe001,
+            .clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF,  /* 0x0006 */
             .attr_number  = 1,
-            .attr_field   = &attr_field,
+            .attr_field   = &attr_field_lock,
         };
         esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_write_attr_cmd_req(&wcmd);
         esp_zb_lock_release();
-        ESP_LOGI(TAG, "[0x%04X EP%d] Child Lock → %s", short_addr, endpoint, val.val.b ? "LOCK" : "UNLOCK");
+        ESP_LOGI(TAG, "[0x%04X EP%d] Child Lock → %s [cluster=0x0006 attr=0x8000]",
+                 short_addr, endpoint, val.val.b ? "LOCK" : "UNLOCK");
         esp_rmaker_param_update_and_report(param, val);
         return ESP_OK;
     }
@@ -749,7 +780,8 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
     node->device          = device;
     node->device_type     = device_type;
     node->attribute_value = false;
-    node->pending_dps     = NULL;
+    node->pending_writes  = NULL;
+    node->poll_timer      = NULL;
     /* Default scaling: multiplier=1, divisor=1 (raw value = real value) */
     node->elec_scale.voltage_multiplier = 1;
     node->elec_scale.voltage_divisor    = 1;
@@ -927,131 +959,118 @@ esp_err_t esp_app_rainmaker_update_keeptime(uint16_t short_address, uint8_t endp
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_KEEP_TIME);
     if (!p) return ESP_ERR_NOT_FOUND;
-    static const char *time_str[] = {"10s", "30s", "60s", "120s"};
-    const char *str = (value <= 3) ? time_str[value] : "30s";
+    /* Z2M ZM35HQ_attr confirmed: 0=30s, 1=60s, 2=120s */
+    static const char *time_str[] = {"30s", "60s", "120s"};
+    const char *str = (value <= 2) ? time_str[value] : "30s";
     esp_rmaker_param_update_and_report(p, esp_rmaker_str(str));
     return ESP_OK;
 }
 
 /* -----------------------------------------------------------------------
- * Tuya DP command queue — enqueue on write, flush on next device wake
+ * ZCL write queue — for sleepy devices (PIR, door sensors).
+ * Mirrors Z2M's sendWhen:'active' pattern: queue the write when the user
+ * changes a setting, transmit it the next time any frame arrives from the
+ * device (it is awake at that moment).
  * --------------------------------------------------------------------- */
 
-/* Internal: actually transmit one DP frame to the device */
-static esp_err_t tuya_dp_transmit(uint16_t short_address, uint8_t endpoint,
-                                   uint8_t dp_id, uint8_t dp_type,
-                                   const uint8_t *value, uint8_t value_len)
-{
-    uint16_t frame_len = 2 + 1 + 1 + 2 + value_len;
-    uint8_t *frame = malloc(frame_len);
-    if (!frame) return ESP_ERR_NO_MEM;
-
-    static uint16_t seq = 0;
-    frame[0] = (seq >> 8) & 0xFF;
-    frame[1] =  seq       & 0xFF;
-    seq++;
-    frame[2] = dp_id;
-    frame[3] = dp_type;
-    frame[4] = (value_len >> 8) & 0xFF;
-    frame[5] =  value_len       & 0xFF;
-    memcpy(&frame[6], value, value_len);
-
-    esp_zb_zcl_custom_cluster_cmd_req_t cmd = {0};
-    cmd.zcl_basic_cmd.dst_addr_u.addr_short = short_address;
-    cmd.zcl_basic_cmd.dst_endpoint          = endpoint;
-    cmd.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
-    cmd.address_mode     = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-    cmd.profile_id       = ESP_ZB_AF_HA_PROFILE_ID;
-    cmd.cluster_id       = 0xEF00;
-    cmd.custom_cmd_id    = 0x00;
-    cmd.dis_default_resp = true;
-    cmd.direction        = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV;
-    cmd.data.type        = ESP_ZB_ZCL_ATTR_TYPE_OCTET_STRING;
-    cmd.data.size        = frame_len;
-    cmd.data.value       = frame;
-
-    esp_zb_lock_acquire(portMAX_DELAY);
-    esp_zb_zcl_custom_cluster_cmd_req(&cmd);
-    esp_zb_lock_release();
-
-    free(frame);
-    return ESP_OK;
-}
-
-/* Public: enqueue a DP — it will be sent on next wake of the device.
- * If the device is always-on (rx_on_when_idle), send immediately instead. */
-esp_err_t esp_app_rainmaker_send_tuya_dp(uint16_t short_address, uint8_t endpoint,
-                                          uint8_t dp_id, uint8_t dp_type,
-                                          const uint8_t *value, uint16_t value_len)
+esp_err_t esp_app_rainmaker_queue_zcl_write(uint16_t short_address, uint8_t endpoint,
+                                             uint16_t cluster_id, uint16_t attr_id,
+                                             uint8_t attr_type,
+                                             const uint8_t *value, uint8_t value_len)
 {
     if (value_len > 8) {
-        ESP_LOGE(TAG, "Tuya DP value too large (%d)", value_len);
+        ESP_LOGE(TAG, "queue_zcl_write: value too large (%d)", value_len);
         return ESP_ERR_INVALID_ARG;
     }
-
     esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
     if (!node) {
-        ESP_LOGW(TAG, "[0x%04X EP%d] send_tuya_dp: device not in list — command dropped", short_address, endpoint);
+        ESP_LOGW(TAG, "[0x%04X EP%d] queue_zcl_write: device not found", short_address, endpoint);
         return ESP_ERR_NOT_FOUND;
     }
 
-    /* Replace any existing pending command for the same dp_id — last write wins */
-    tuya_pending_dp_t *existing = node->pending_dps;
-    while (existing) {
-        if (existing->dp_id == dp_id) {
-            existing->dp_type  = dp_type;
-            existing->value_len = (uint8_t)value_len;
-            memcpy(existing->value, value, value_len);
-            ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP%d queued (updated existing)",
-                     short_address, endpoint, dp_id);
+    /* Last-write-wins: if same attr already queued, update its value */
+    for (pending_zcl_write_t *w = node->pending_writes; w; w = w->next) {
+        if (w->cluster_id == cluster_id && w->attr_id == attr_id) {
+            w->attr_type  = attr_type;
+            w->value_len  = value_len;
+            memcpy(w->value, value, value_len);
+            ESP_LOGI(TAG, "[0x%04X EP%d] ZCL write queued (updated): cluster=0x%04X attr=0x%04X val=%d",
+                     short_address, endpoint, cluster_id, attr_id, value[0]);
             return ESP_OK;
         }
-        existing = existing->next;
     }
 
-    /* New entry */
-    tuya_pending_dp_t *pending = malloc(sizeof(tuya_pending_dp_t));
-    if (!pending) return ESP_ERR_NO_MEM;
-    pending->dp_id     = dp_id;
-    pending->dp_type   = dp_type;
-    pending->value_len = (uint8_t)value_len;
-    memcpy(pending->value, value, value_len);
-    pending->next      = node->pending_dps;
-    node->pending_dps  = pending;
+    pending_zcl_write_t *w = malloc(sizeof(pending_zcl_write_t));
+    if (!w) return ESP_ERR_NO_MEM;
+    w->cluster_id = cluster_id;
+    w->attr_id    = attr_id;
+    w->attr_type  = attr_type;
+    w->value_len  = value_len;
+    memcpy(w->value, value, value_len);
+    w->next            = node->pending_writes;
+    node->pending_writes = w;
 
-    ESP_LOGI(TAG, "[0x%04X EP%d] Tuya DP%d queued (will send on next wake)",
-             short_address, endpoint, dp_id);
+    ESP_LOGI(TAG, "[0x%04X EP%d] ZCL write queued: cluster=0x%04X attr=0x%04X val=%d (will send on next wake)",
+             short_address, endpoint, cluster_id, attr_id, value[0]);
     return ESP_OK;
 }
 
-/* Public: flush all pending DPs for a device — call when any frame is
- * received from the device (it is awake at that moment). */
-esp_err_t esp_app_rainmaker_flush_pending_dps(uint16_t short_address, uint8_t endpoint)
+esp_err_t esp_app_rainmaker_flush_pending_writes(uint16_t short_address, uint8_t endpoint)
 {
     esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
-    if (!node) {
-        ESP_LOGD(TAG, "[0x%04X EP%d] flush: device not in list — queue skipped", short_address, endpoint);
-        return ESP_OK;
-    }
+    if (!node || !node->pending_writes) return ESP_OK;
 
-    /* Device is awake — flush any pending Tuya DP commands */
-    if (!node->pending_dps) return ESP_OK;
+    ESP_LOGI(TAG, "[0x%04X EP%d] Device awake — flushing pending ZCL writes", short_address, endpoint);
 
-    ESP_LOGI(TAG, "[0x%04X EP%d] Device awake — flushing pending DP commands",
-             short_address, endpoint);
+    pending_zcl_write_t *w = node->pending_writes;
+    node->pending_writes = NULL;  /* detach before sending */
 
-    tuya_pending_dp_t *cmd = node->pending_dps;
-    node->pending_dps = NULL;  /* detach list before sending */
+    while (w) {
+        pending_zcl_write_t *next = w->next;
 
-    while (cmd) {
-        tuya_pending_dp_t *next = cmd->next;
-        ESP_LOGI(TAG, "[0x%04X EP%d] Sending queued Tuya DP%d",
-                 short_address, endpoint, cmd->dp_id);
-        tuya_dp_transmit(short_address, endpoint,
-                         cmd->dp_id, cmd->dp_type,
-                         cmd->value, cmd->value_len);
-        free(cmd);
-        cmd = next;
+        /* Build attr field on stack — safe within the Zigbee lock */
+        esp_zb_zcl_attribute_t attr_field;
+        attr_field.id         = w->attr_id;
+        attr_field.data.type  = w->attr_type;
+        attr_field.data.size  = w->value_len;
+        attr_field.data.value = w->value;
+
+        esp_zb_zcl_write_attr_cmd_t cmd = {
+            .zcl_basic_cmd.dst_addr_u.addr_short = short_address,
+            .zcl_basic_cmd.dst_endpoint          = endpoint,
+            .zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT,
+            .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+            .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+            .clusterID    = w->cluster_id,
+            .attr_number  = 1,
+            .attr_field   = &attr_field,
+        };
+
+        ESP_LOGI(TAG, "[0x%04X EP%d] Sending ZCL write: cluster=0x%04X attr=0x%04X val=%d",
+                 short_address, endpoint, w->cluster_id, w->attr_id, w->value[0]);
+
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_zcl_write_attr_cmd_req(&cmd);
+        esp_zb_lock_release();
+
+        /* Read back the attribute immediately after writing to verify it was applied.
+         * Response arrives in zb_read_attr_resp_handler which already handles
+         * 0x0013 (sensitivity) and 0xF001 (keep_time) and logs the value. */
+        uint16_t read_attr = w->attr_id;
+        esp_zb_zcl_read_attr_cmd_t read_cmd = {0};
+        read_cmd.zcl_basic_cmd.dst_addr_u.addr_short = short_address;
+        read_cmd.zcl_basic_cmd.dst_endpoint          = endpoint;
+        read_cmd.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+        read_cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+        read_cmd.clusterID    = w->cluster_id;
+        read_cmd.attr_number  = 1;
+        read_cmd.attr_field   = &read_attr;
+        esp_zb_zcl_read_attr_cmd_req(&read_cmd);
+        ESP_LOGI(TAG, "[0x%04X EP%d] Read-back queued: cluster=0x%04X attr=0x%04X (verify write applied)",
+                 short_address, endpoint, w->cluster_id, w->attr_id);
+
+        free(w);
+        w = next;
     }
     return ESP_OK;
 }
