@@ -62,7 +62,7 @@ static const char *TAG = "esp_app_rainmaker";
 
 static uint8_t  device_count = 0;
 static uint16_t device_addrs[ZIGBEE_MAX_DEVICE_COUNT];
-static bool     perform_factory_reset = false;
+static bool     home_mode = false;  /* when true, motion alerts are suppressed */
 
 esp_rmaker_device_t                    *zigbee_gw_device;
 esp_rainmaker_gateway_joining_device_list_t *end_device_list = NULL;
@@ -330,22 +330,21 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
     }
 
     if (strcmp(param_name, PARAM_ENERGY_RESET) == 0) {
-        /* Only act on true (trigger fires true then false) */
         if (!val.val.b) return ESP_OK;
         uint32_t private_data = *(uint32_t *)esp_rmaker_device_get_priv_data(device);
         uint16_t short_addr = (uint16_t)(private_data >> 16);
         uint8_t  endpoint   = (uint8_t)(private_data);
-        /* TS011F energy reset: send command 0x00 (resetFactDefault) to
-         * cluster 0x0000 (genBasic). This is the only known working method
-         * for this device — seMetering has no reset command. */
+        /* Step 1: send genBasic resetFactDefault (cmd 0x00) — no payload, no ACK.
+         * This is the only confirmed working method for TS011F energy reset.
+         * Z2M docs: Cluster 0x00, Command 0, Payload: empty. */
         esp_zb_zcl_custom_cluster_cmd_req_t cmd = {0};
         cmd.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
         cmd.zcl_basic_cmd.dst_endpoint          = endpoint;
         cmd.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
         cmd.address_mode     = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
         cmd.profile_id       = ESP_ZB_AF_HA_PROFILE_ID;
-        cmd.cluster_id       = 0x0000; /* genBasic */
-        cmd.custom_cmd_id    = 0x00;   /* resetFactDefault */
+        cmd.cluster_id       = 0x0000;  /* genBasic */
+        cmd.custom_cmd_id    = 0x00;    /* resetFactDefault */
         cmd.dis_default_resp = true;
         cmd.direction        = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV;
         cmd.data.type        = ESP_ZB_ZCL_ATTR_TYPE_NULL;
@@ -354,9 +353,24 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
         esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_custom_cluster_cmd_req(&cmd);
         esp_zb_lock_release();
-        ESP_LOGI(TAG, "[0x%04X EP%d] Sent energy reset command (genBasic resetFactDefault)",
-                 short_addr, endpoint);
-        /* Report param back to false so the trigger resets visually */
+        ESP_LOGI(TAG, "[0x%04X EP%d] Energy reset sent — reading back to verify", short_addr, endpoint);
+
+        /* Step 2: read back currentSummDelivered (seMetering attr 0x0000) to verify.
+         * Response arrives in zb_read_attr_resp_handler which will update the
+         * Energy param in RainMaker with the new value (should be 0). */
+        static uint16_t energy_attr_id = 0x0000;  /* currentSummDelivered */
+        esp_zb_zcl_read_attr_cmd_t read_cmd = {0};
+        read_cmd.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+        read_cmd.zcl_basic_cmd.dst_endpoint          = endpoint;
+        read_cmd.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+        read_cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+        read_cmd.clusterID    = 0x0702;  /* seMetering */
+        read_cmd.attr_number  = 1;
+        read_cmd.attr_field   = &energy_attr_id;
+        esp_zb_lock_acquire(portMAX_DELAY);
+        esp_zb_zcl_read_attr_cmd_req(&read_cmd);
+        esp_zb_lock_release();
+
         esp_rmaker_param_update_and_report(param, esp_rmaker_bool(false));
         return ESP_OK;
     }
@@ -552,6 +566,15 @@ static esp_err_t write_cb(const esp_rmaker_device_t *device,
     const char *param_name = esp_rmaker_param_get_name(param);
     ESP_LOGI(TAG, "Received device=%s param=%s",
              esp_rmaker_device_get_name(device), param_name);
+
+    if (strcmp(param_name, "Home Mode") == 0) {
+        home_mode = val.val.b;
+        ESP_LOGI(TAG, "Home Mode: %s — motion alerts %s",
+                 home_mode ? "ON" : "OFF",
+                 home_mode ? "SUPPRESSED" : "ACTIVE");
+        esp_rmaker_param_update_and_report(param, val);
+        return ESP_OK;
+    }
 
     if (strcmp(param_name, ESP_RMAKER_DEF_ADD_ZIGBEE_DEVICE) == 0) {
 #if CONFIG_ZIGBEE_INSTALLCODE_ENABLED
@@ -918,16 +941,22 @@ esp_err_t esp_app_rainmaker_update_ias_param(uint16_t short_address, uint8_t end
         char alert[80];
         switch (node->device_type) {
         case ZB_DEVICE_TYPE_WATER_LEAK:
+            /* Water leak always alerts — never suppressed by home mode */
             snprintf(alert, sizeof(alert), "💧 Water leak detected! (%s)", dev_name);
             esp_rmaker_raise_alert(alert);
             break;
         case ZB_DEVICE_TYPE_PIR_LUX:
         case ZB_DEVICE_TYPE_MOTION:
-            snprintf(alert, sizeof(alert), "🚶 Motion detected! (%s)", dev_name);
-            esp_rmaker_raise_alert(alert);
+            if (!home_mode) {
+                snprintf(alert, sizeof(alert), "🚶 Motion detected! (%s)", dev_name);
+                esp_rmaker_raise_alert(alert);
+            } else {
+                ESP_LOGI(TAG, "[%s] Motion detected — alert suppressed (Home Mode ON)", dev_name);
+            }
             break;
         case ESP_ZB_HA_IAS_ZONE_ID:
         default:
+            /* Door alerts always fire — suppressing them when home would be a separate setting */
             snprintf(alert, sizeof(alert), "🚪 Door opened! (%s)", dev_name);
             esp_rmaker_raise_alert(alert);
             break;
@@ -1366,30 +1395,37 @@ static void resume_device(void)
  * Factory reset button
  * --------------------------------------------------------------------- */
 
-static void button_factory_reset_pressed_cb(void *arg, void *data)
-{
-    if (!perform_factory_reset) {
-        ESP_LOGI(TAG, "Factory reset triggered. Release to confirm.");
-        perform_factory_reset = true;
-    }
-}
+/* -----------------------------------------------------------------------
+ * Reset button — two thresholds:
+ *   3s hold  → Wi-Fi credentials reset only (device stays in RainMaker account)
+ *  10s hold  → Full factory reset (device removed from account)
+ * --------------------------------------------------------------------- */
 
-static void button_factory_reset_released_cb(void *arg, void *data)
+#define WIFI_RESET_HOLD_MS    3000
+#define FACTORY_RESET_HOLD_MS 10000
+
+static void button_press_up_cb(void *arg, void *data)
 {
-    if (perform_factory_reset) {
-        ESP_LOGI(TAG, "Starting factory reset");
+    button_handle_t btn = (button_handle_t)arg;
+    uint32_t hold_ms = iot_button_get_ticks_time(btn);
+
+    if (hold_ms >= FACTORY_RESET_HOLD_MS) {
+        ESP_LOGW(TAG, "BOOT held %lums — Full factory reset", (unsigned long)hold_ms);
         esp_rmaker_factory_reset(RESET_DELAY, REBOOT_DELAY);
-        perform_factory_reset = false;
+    } else if (hold_ms >= WIFI_RESET_HOLD_MS) {
+        ESP_LOGW(TAG, "BOOT held %lums — Wi-Fi credentials reset only", (unsigned long)hold_ms);
+        esp_rmaker_wifi_reset(RESET_DELAY, REBOOT_DELAY);
+    } else {
+        ESP_LOGI(TAG, "BOOT held %lums — too short, ignored (3s=WiFi reset, 10s=factory reset)",
+                 (unsigned long)hold_ms);
     }
 }
 
 static esp_err_t app_reset_button_register(button_handle_t btn)
 {
     if (!btn) return ESP_ERR_INVALID_ARG;
-    esp_err_t err = 0;
-    err |= iot_button_register_cb(btn, BUTTON_LONG_PRESS_HOLD, button_factory_reset_pressed_cb, NULL);
-    err |= iot_button_register_cb(btn, BUTTON_PRESS_UP, button_factory_reset_released_cb, NULL);
-    return err;
+    /* Single callback on release — measure hold duration and decide action */
+    return iot_button_register_cb(btn, BUTTON_PRESS_UP, button_press_up_cb, btn);
 }
 
 static void app_driver_init(void)
@@ -1429,6 +1465,13 @@ void esp_app_rainmaker_main(void)
 
     zigbee_gw_device = esp_rmaker_zigbee_gateway_device_create("Zigbee_Gateway", NULL);
     esp_rmaker_device_add_cb(zigbee_gw_device, write_cb, NULL);
+
+    /* Home Mode — suppresses motion alerts when you're home */
+    esp_rmaker_param_t *home_mode_param = esp_rmaker_param_create(
+        "Home Mode", NULL, esp_rmaker_bool(false), PROP_FLAG_READ | PROP_FLAG_WRITE);
+    esp_rmaker_param_add_ui_type(home_mode_param, ESP_RMAKER_UI_TOGGLE);
+    esp_rmaker_device_add_param(zigbee_gw_device, home_mode_param);
+
     esp_rmaker_node_add_device(node, zigbee_gw_device);
 
     for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) device_addrs[i] = 0xFFFE;

@@ -1,11 +1,12 @@
-# Name,   Type, SubType, Offset,  Size, Flags
-# Note: Firmware partition offset needs to be 64K aligned, initial 36K (9 sectors) are reserved for bootloader and partition table
-sec_cert,  0x3F, ,0xd000,    0x3000, ,  # Never mark this as an encrypted partition
-nvs,      data, nvs,     0x10000,   0x6000,
-otadata,  data, ota,     ,          0x2000
-phy_init, data, phy,     ,          0x1000,
-fctry,    data, nvs,     ,          0x6000,
-factory,  app,  factory, ,          2M,
-zb_storage, data, fat,   ,          16K,
-zb_fct,     data, fat,   ,          1K,
-rcp_fw,     data, spiffs,,          640k,
+# Name,     Type, SubType,  Offset,    Size,   Flags
+# Flash: 4MB (0x400000). App partitions 64K aligned.
+# rcp_fw removed — RCP already flashed to ESP32-H2, partition no longer needed.
+sec_cert,   0x3F, ,         0xd000,    0x3000,
+nvs,        data, nvs,      0x10000,   0x6000,
+otadata,    data, ota,      ,          0x2000,
+phy_init,   data, phy,      ,          0x1000,
+fctry,      data, nvs,      ,          0x6000,
+ota_0,      app,  ota_0,    0x20000,   0x1E0000,
+ota_1,      app,  ota_1,    0x200000,  0x1E0000,
+zb_storage, data, fat,      0x3E0000,  0x4000,
+zb_fct,     data, fat,      0x3E4000,  0x1000,
