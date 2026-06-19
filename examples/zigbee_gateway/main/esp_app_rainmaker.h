@@ -44,6 +44,20 @@ esp_err_t esp_app_rainmaker_update_power(uint16_t short_address, uint8_t endpoin
 esp_err_t esp_app_rainmaker_update_current(uint16_t short_address, uint8_t endpoint, float amps);
 esp_err_t esp_app_rainmaker_update_voltage(uint16_t short_address, uint8_t endpoint, float volts);
 
+/* Extra Electrical Measurement attributes — populated by devices that
+ * expose them (our 2-channel meter does; most smart plugs don't bother,
+ * the params just stay at their 0.0 default for those). */
+esp_err_t esp_app_rainmaker_update_apparent_power(uint16_t short_address, uint8_t endpoint, float va);
+esp_err_t esp_app_rainmaker_update_reactive_power(uint16_t short_address, uint8_t endpoint, float var_q);
+esp_err_t esp_app_rainmaker_update_power_factor(uint16_t short_address, uint8_t endpoint, float pf);
+
+/* Start periodic Electrical Measurement + Metering polling for a
+ * measurement-only energy meter (no relay). Same idea as
+ * esp_app_rainmaker_start_plug_polling() but also reads ReactivePower/
+ * ApparentPower/PowerFactor and both Metering summation attributes
+ * (Delivered + Received) instead of just the plug's 3+1. */
+esp_err_t esp_app_rainmaker_start_meter_polling(uint16_t short_address, uint8_t endpoint);
+
 /* Update a string setting param on plug (indicator_mode, power_outage_memory) */
 esp_err_t esp_app_rainmaker_update_plug_setting(uint16_t short_address, uint8_t endpoint,
                                                   const char *param_name, const char *value);
@@ -54,6 +68,12 @@ esp_err_t esp_app_rainmaker_update_plug_bool(uint16_t short_address, uint8_t end
 
 /* Energy update (kWh, float) — from seMetering cluster 0x0702 attr 0x0000 */
 esp_err_t esp_app_rainmaker_update_energy(uint16_t short_address, uint8_t endpoint, float kwh);
+
+/* Energy received (kWh, float) — bidirectional/exported energy, from
+ * seMetering cluster 0x0702 attr 0x0001 (CurrentSummationReceived). Only
+ * meaningful for devices that can export (our 2-channel CT meter); smart
+ * plugs never populate this. */
+esp_err_t esp_app_rainmaker_update_energy_received(uint16_t short_address, uint8_t endpoint, float kwh);
 
 /* Temperature update (°C, float) */
 esp_err_t esp_app_rainmaker_update_temperature(uint16_t short_address,

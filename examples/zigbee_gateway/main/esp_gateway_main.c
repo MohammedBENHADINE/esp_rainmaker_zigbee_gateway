@@ -66,11 +66,13 @@ static bool has_server_cluster(const esp_zb_af_simple_desc_1_1_t *desc, uint16_t
  * --------------------------------------------------------------------- */
 static uint16_t detect_device_type(const esp_zb_af_simple_desc_1_1_t *desc)
 {
-    bool has_ias   = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE);
-    bool has_lux   = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_ILLUMINANCE_MEASUREMENT);
-    bool has_temp  = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT);
-    bool has_humi  = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_REL_HUMIDITY_MEASUREMENT);
-    bool has_onoff = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_ON_OFF);
+    bool has_ias      = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE);
+    bool has_lux      = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_ILLUMINANCE_MEASUREMENT);
+    bool has_temp     = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT);
+    bool has_humi     = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_REL_HUMIDITY_MEASUREMENT);
+    bool has_onoff    = has_server_cluster(desc, ESP_ZB_ZCL_CLUSTER_ID_ON_OFF);
+    bool has_elec     = has_server_cluster(desc, 0x0B04); /* Electrical Measurement */
+    bool has_metering = has_server_cluster(desc, 0x0702); /* Simple Metering */
 
     /* PIR + LUX: IAS zone AND illuminance */
     if (has_ias && has_lux)  return ZB_DEVICE_TYPE_PIR_LUX;
@@ -84,8 +86,18 @@ static uint16_t detect_device_type(const esp_zb_af_simple_desc_1_1_t *desc)
     /* Door / window sensor: IAS zone only */
     if (has_ias)              return ESP_ZB_HA_IAS_ZONE_ID;
 
-    /* On/Off light */
+    /* On/Off light / smart plug — has a relay. Checked BEFORE the meter
+     * case below: a smart plug with metering (TS011F etc.) has On/Off
+     * *and* Electrical Measurement/Metering, and we still want that one
+     * routed through the existing plug path, not the new meter path. */
     if (has_onoff)            return ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID;
+
+    /* Pure energy meter: Electrical Measurement and/or Metering, no
+     * relay. This is the gap that used to fall through to "unknown" —
+     * a measurement-only device (clamp-on meter, our 2-channel BL0939
+     * board) was never recognized at all, since the old logic only ever
+     * reached elec-measurement handling via the has_onoff branch above. */
+    if (has_elec || has_metering) return ZB_DEVICE_TYPE_ENERGY_METER;
 
     return 0xFFFF; /* unknown */
 }
@@ -235,6 +247,21 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
             float volts = (float)raw * v_mul / v_div;
             ESP_LOGI(TAG, "[0x%04X EP%d] Voltage: %.1f V", src_addr, src_ep, volts);
             esp_app_rainmaker_update_voltage(src_addr, src_ep, volts);
+        } else if (attr_id == 0x050E) {
+            int16_t raw = *(int16_t *)val;
+            float var_q = (float)raw * p_mul / p_div;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Reactive Power: %.1f VAr", src_addr, src_ep, var_q);
+            esp_app_rainmaker_update_reactive_power(src_addr, src_ep, var_q);
+        } else if (attr_id == 0x050F) {
+            uint16_t raw = *(uint16_t *)val;
+            float va = (float)raw * p_mul / p_div;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Apparent Power: %.1f VA", src_addr, src_ep, va);
+            esp_app_rainmaker_update_apparent_power(src_addr, src_ep, va);
+        } else if (attr_id == 0x0510) {
+            int8_t raw = *(int8_t *)val;
+            float pf = (float)raw / 100.0f;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Power Factor: %.2f", src_addr, src_ep, pf);
+            esp_app_rainmaker_update_power_factor(src_addr, src_ep, pf);
         }
     }
     /* seMetering CurrentSummationDelivered — unsolicited report */
@@ -244,6 +271,14 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
         float kwh = (float)raw / 100.0f;
         ESP_LOGI(TAG, "[0x%04X EP%d] Energy: %.2f kWh", src_addr, src_ep, kwh);
         esp_app_rainmaker_update_energy(src_addr, src_ep, kwh);
+    }
+    /* seMetering CurrentSummationReceived — unsolicited report (bidirectional) */
+    else if (cluster == 0x0702 && attr_id == 0x0001) {
+        uint64_t raw = 0;
+        memcpy(&raw, val, 6);
+        float kwh = (float)raw / 100.0f;
+        ESP_LOGI(TAG, "[0x%04X EP%d] Energy Received: %.2f kWh", src_addr, src_ep, kwh);
+        esp_app_rainmaker_update_energy_received(src_addr, src_ep, kwh);
     }
     else {
         ESP_LOGD(TAG, "[0x%04X EP%d] Attr report cluster=0x%04X attr=0x%04X (unhandled)",
@@ -291,15 +326,45 @@ static void active_ep_cb(esp_zb_zdp_status_t zdo_status,
     for (uint8_t i = 0; i < ep_count; i++)
         ESP_LOGI(TAG, "[0x%04X]   EP%d", device->short_addr, ep_id_list[i]);
 
-    /* Query simple descriptor on the first endpoint.
-     * For multi-endpoint devices (e.g. dual sockets), only EP1/EP2 is typical.
-     * We use the first reported endpoint as the primary. */
-    device->endpoint = ep_id_list[0];
-    esp_zb_zdo_simple_desc_req_param_t req = {
-        .addr_of_interest = device->short_addr,
-        .endpoint         = ep_id_list[0],
-    };
-    esp_zb_zdo_simple_desc_req(&req, simple_desc_cb, (void *)device);
+    /* Query simple descriptor on EVERY active endpoint, not just the
+     * first. The old code only ever looked at ep_id_list[0] — fine for a
+     * single-endpoint device, but it silently drops every endpoint past
+     * the first on a real multi-endpoint device (e.g. our 2-channel
+     * energy meter, which puts CT1 on EP1 and CT2 on EP2 — the old code
+     * would register CT1 and never even ask about EP2).
+     *
+     * Each endpoint gets its own independently-allocated device_params_t
+     * and its own simple_desc_req — these are async and keyed by the
+     * user_ctx pointer the stack hands back in simple_desc_cb, so firing
+     * several in a row here is safe; they don't need to be sequenced one
+     * after another the way esp_zb_discovery.c's passive logger does it.
+     *
+     * Skip endpoint 0 (ZDO) and 242 (Green Power), same convention as
+     * esp_zb_discovery.c. */
+    uint16_t short_addr = device->short_addr;
+    free(device);
+    device = NULL;
+
+    for (uint8_t i = 0; i < ep_count; i++) {
+        uint8_t ep = ep_id_list[i];
+        if (ep == 0 || ep == 242) {
+            ESP_LOGI(TAG, "[0x%04X]   EP%d skipped (ZDO/Green Power)", short_addr, ep);
+            continue;
+        }
+        device_params_t *ep_device = malloc(sizeof(device_params_t));
+        if (!ep_device) {
+            ESP_LOGE(TAG, "[0x%04X EP%d] malloc failed — endpoint dropped", short_addr, ep);
+            continue;
+        }
+        memset(ep_device, 0, sizeof(device_params_t));
+        ep_device->short_addr = short_addr;
+        ep_device->endpoint   = ep;
+        esp_zb_zdo_simple_desc_req_param_t req = {
+            .addr_of_interest = short_addr,
+            .endpoint         = ep,
+        };
+        esp_zb_zdo_simple_desc_req(&req, simple_desc_cb, (void *)ep_device);
+    }
 }
 
 /* Static slot for retry — only one device retrying at a time */
@@ -465,6 +530,39 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
         esp_app_rainmaker_start_plug_polling(short_addr, endpoint);
         break;
 
+    case ZB_DEVICE_TYPE_ENERGY_METER:
+        esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_ENERGY_METER, short_addr, endpoint);
+        /* Read AC scaling factors from device before starting polling —
+         * same read as the smart-plug path; a meter with no relay still
+         * needs these to interpret RMSVoltage/RMSCurrent/ActivePower. */
+        {
+            static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
+            esp_zb_zcl_read_attr_cmd_t scale_req = {0};
+            scale_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+            scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+            scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+            scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            scale_req.clusterID    = 0x0B04;
+            scale_req.attr_number  = 6;
+            scale_req.attr_field   = scale_attrs;
+            esp_zb_zcl_read_attr_cmd_req(&scale_req);
+        }
+        /* Read genBasic: ManufacturerName(0x0004), ModelIdentifier(0x0005), SWBuildID(0x4000) */
+        {
+            static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
+            esp_zb_zcl_read_attr_cmd_t basic_req = {0};
+            basic_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+            basic_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+            basic_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+            basic_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            basic_req.clusterID    = 0x0000; /* genBasic */
+            basic_req.attr_number  = 3;
+            basic_req.attr_field   = basic_attrs;
+            esp_zb_zcl_read_attr_cmd_req(&basic_req);
+        }
+        esp_app_rainmaker_start_meter_polling(short_addr, endpoint);
+        break;
+
     case ESP_ZB_HA_IAS_ZONE_ID:
         esp_zigbee_write_ias_cie_address(short_addr, endpoint);
         esp_app_rainmaker_add_joining_device(ESP_ZB_HA_IAS_ZONE_ID, short_addr, endpoint);
@@ -621,6 +719,26 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
                     float volts = (float)raw * v_mul / v_div;
                     ESP_LOGI(TAG, "[0x%04X EP%d] Voltage (poll): %.1f V", src_addr, src_ep, volts);
                     esp_app_rainmaker_update_voltage(src_addr, src_ep, volts);
+                } else if (var->attribute.id == 0x050E) {
+                    /* ReactivePower — uses the same Power multiplier/divisor
+                     * pair per ZCL spec (no separate reactive scale attrs). */
+                    int16_t raw = *(int16_t *)var->attribute.data.value;
+                    float var_q = (float)raw * p_mul / p_div;
+                    ESP_LOGI(TAG, "[0x%04X EP%d] Reactive Power (poll): %.1f VAr", src_addr, src_ep, var_q);
+                    esp_app_rainmaker_update_reactive_power(src_addr, src_ep, var_q);
+                } else if (var->attribute.id == 0x050F) {
+                    /* ApparentPower — also scaled by the Power multiplier/divisor. */
+                    uint16_t raw = *(uint16_t *)var->attribute.data.value;
+                    float va = (float)raw * p_mul / p_div;
+                    ESP_LOGI(TAG, "[0x%04X EP%d] Apparent Power (poll): %.1f VA", src_addr, src_ep, va);
+                    esp_app_rainmaker_update_apparent_power(src_addr, src_ep, va);
+                } else if (var->attribute.id == 0x0510) {
+                    /* PowerFactor — ZCL spec: int8, range -100..100 = -1.00..1.00,
+                     * NOT scaled by the multiplier/divisor pair. */
+                    int8_t raw = *(int8_t *)var->attribute.data.value;
+                    float pf = (float)raw / 100.0f;
+                    ESP_LOGI(TAG, "[0x%04X EP%d] Power Factor (poll): %.2f", src_addr, src_ep, pf);
+                    esp_app_rainmaker_update_power_factor(src_addr, src_ep, pf);
                 }
             }
         }
@@ -644,6 +762,20 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             ESP_LOGI(TAG, "[0x%04X EP%d] Energy (poll): %.2f kWh (raw %llu)",
                      src_addr, src_ep, kwh, (unsigned long long)raw);
             esp_app_rainmaker_update_energy(src_addr, src_ep, kwh);
+        }
+
+        /* seMetering CurrentSummationReceived (cluster 0x0702, attr 0x0001) —
+         * bidirectional/exported energy, same /100 convention as Delivered.
+         * Only the 2-channel meter firmware (no relay) populates this;
+         * smart plugs leave it at zero since they don't export energy. */
+        else if (cluster == 0x0702 && var->attribute.id == 0x0001) {
+            uint64_t raw = 0;
+            memcpy(&raw, var->attribute.data.value,
+                   (var->attribute.data.size < 8) ? var->attribute.data.size : 8);
+            float kwh = (float)raw / 100.0f;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Energy Received (poll): %.2f kWh (raw %llu)",
+                     src_addr, src_ep, kwh, (unsigned long long)raw);
+            esp_app_rainmaker_update_energy_received(src_addr, src_ep, kwh);
         }
 
         /* IAS Zone Type (cluster 0x0500, attr 0x0001) */

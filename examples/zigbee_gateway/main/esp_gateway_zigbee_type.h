@@ -20,6 +20,7 @@
 #define ZB_DEVICE_TYPE_WATER_LEAK    0x0A03   /* IAS Zone type: water/flood */
 #define ZB_DEVICE_TYPE_MOTION        0x0A04   /* IAS Zone type: motion only */
 #define ZB_DEVICE_TYPE_FIRE          0x0A05   /* IAS Zone type: fire/smoke */
+#define ZB_DEVICE_TYPE_ENERGY_METER  0x0A06   /* Electrical Measurement +/or */
 
 /* IAS Zone Type attribute values (cluster 0x0500, attr 0x0001) */
 #define ZB_IAS_ZONE_TYPE_MOTION      0x000D

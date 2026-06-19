@@ -57,6 +57,10 @@
 #define PARAM_DELETE         "Delete device"
 #define PARAM_ENERGY         "Energy (kWh)"
 #define PARAM_ENERGY_RESET   "Reset Energy"
+#define PARAM_ENERGY_RECEIVED "Energy Received (kWh)"
+#define PARAM_APPARENT_POWER "Apparent Power"
+#define PARAM_REACTIVE_POWER "Reactive Power"
+#define PARAM_POWER_FACTOR   "Power Factor"
 
 static const char *TAG = "esp_app_rainmaker";
 
@@ -678,6 +682,62 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
         }
         break;
 
+    /* ── Energy meter (measurement-only, no relay) ──
+     * Same Electrical Measurement + Metering data as the smart-plug case
+     * above, minus anything relay-related, plus the three attributes the
+     * plug case never bothered with (most plugs don't report them) and
+     * the bidirectional "Energy Received" counter. Generic sensor
+     * template since there's no RainMaker "energy meter" device type —
+     * same choice already made here for water-leak/motion/etc. below. */
+    case ZB_DEVICE_TYPE_ENERGY_METER:
+        snprintf(device_name, sizeof(device_name), "Meter_0x%04X_%d", short_address, endpoint);
+        device = esp_rmaker_device_create(device_name, "esp.device.sensor", (void *)priv);
+        if (device) {
+            esp_rmaker_device_add_param(device,
+                esp_rmaker_name_param_create(ESP_RMAKER_DEF_NAME_PARAM, device_name));
+
+            esp_rmaker_param_t *pv = esp_rmaker_param_create(
+                "Voltage", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pv, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, pv);
+
+            esp_rmaker_param_t *pc = esp_rmaker_param_create(
+                "Current", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pc, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, pc);
+
+            esp_rmaker_param_t *pp = esp_rmaker_param_create(
+                "Active Power", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pp, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, pp);
+
+            esp_rmaker_param_t *papp = esp_rmaker_param_create(
+                PARAM_APPARENT_POWER, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(papp, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, papp);
+
+            esp_rmaker_param_t *pre = esp_rmaker_param_create(
+                PARAM_REACTIVE_POWER, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pre, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, pre);
+
+            esp_rmaker_param_t *ppf = esp_rmaker_param_create(
+                PARAM_POWER_FACTOR, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(ppf, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, ppf);
+
+            esp_rmaker_param_t *pe = esp_rmaker_param_create(
+                PARAM_ENERGY, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pe, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, pe);
+
+            esp_rmaker_param_t *per = esp_rmaker_param_create(
+                PARAM_ENERGY_RECEIVED, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(per, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, per);
+        }
+        break;
+
     /* ── Door / window sensor ── */
     case ESP_ZB_HA_IAS_ZONE_ID:
         snprintf(device_name, sizeof(device_name), "Door_0x%04X_%d", short_address, endpoint);
@@ -1100,7 +1160,9 @@ esp_err_t esp_app_rainmaker_flush_pending_writes(uint16_t short_address, uint8_t
         read_cmd.clusterID    = w->cluster_id;
         read_cmd.attr_number  = 1;
         read_cmd.attr_field   = &read_attr;
+        esp_zb_lock_acquire(portMAX_DELAY);
         esp_zb_zcl_read_attr_cmd_req(&read_cmd);
+        esp_zb_lock_release();
         ESP_LOGI(TAG, "[0x%04X EP%d] Read-back queued: cluster=0x%04X attr=0x%04X (verify write applied)",
                  short_address, endpoint, w->cluster_id, w->attr_id);
 
@@ -1181,6 +1243,46 @@ esp_err_t esp_app_rainmaker_update_energy(uint16_t short_address, uint8_t endpoi
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_ENERGY);
     if (!p) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_update_and_report(p, esp_rmaker_float(kwh));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_energy_received(uint16_t short_address, uint8_t endpoint, float kwh)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_ENERGY_RECEIVED);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(kwh));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_apparent_power(uint16_t short_address, uint8_t endpoint, float va)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_APPARENT_POWER);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(va));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_reactive_power(uint16_t short_address, uint8_t endpoint, float var_q)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_REACTIVE_POWER);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(var_q));
+    return ESP_OK;
+}
+
+esp_err_t esp_app_rainmaker_update_power_factor(uint16_t short_address, uint8_t endpoint, float pf)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_POWER_FACTOR);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(pf));
     return ESP_OK;
 }
 
@@ -1288,7 +1390,9 @@ static void plug_poll_timer_cb(void *arg)
     elec_req.clusterID    = 0x0B04;  /* Electrical Measurement */
     elec_req.attr_number  = 3;
     elec_req.attr_field   = elec_attrs;
+    esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_read_attr_cmd_req(&elec_req);
+    esp_zb_lock_release();
 
     /* Read seMetering: CurrentSummationDelivered (0x0000) = cumulative energy */
     static uint16_t meter_attr = 0x0000;
@@ -1300,7 +1404,9 @@ static void plug_poll_timer_cb(void *arg)
     meter_req.clusterID    = 0x0702; /* seMetering */
     meter_req.attr_number  = 1;
     meter_req.attr_field   = &meter_attr;
+    esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_read_attr_cmd_req(&meter_req);
+    esp_zb_lock_release();
 }
 
 esp_err_t esp_app_rainmaker_start_plug_polling(uint16_t short_address, uint8_t endpoint)
@@ -1336,6 +1442,79 @@ esp_err_t esp_app_rainmaker_start_plug_polling(uint16_t short_address, uint8_t e
     return ESP_OK;
 }
 
+/* -----------------------------------------------------------------------
+ * Electrical measurement + metering polling for measurement-only meters
+ * (no relay). Same idea as the plug poller above, but reads the full set:
+ * Voltage/Current/ActivePower/ReactivePower/ApparentPower/PowerFactor on
+ * 0x0B04, and BOTH summation directions (Delivered + Received) on 0x0702.
+ * Reuses the same plug_poll_ctx_t / PLUG_POLL_INTERVAL_MS — it's just a
+ * (short_addr, endpoint) pair and a cadence, nothing plug-specific about
+ * either, despite the name.
+ * --------------------------------------------------------------------- */
+
+static void meter_poll_timer_cb(void *arg)
+{
+    plug_poll_ctx_t *ctx = (plug_poll_ctx_t *)arg;
+
+    static uint16_t elec_attrs[] = {0x0505, 0x0508, 0x050B, 0x050E, 0x050F, 0x0510};
+    esp_zb_zcl_read_attr_cmd_t elec_req = {0};
+    elec_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
+    elec_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
+    elec_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    elec_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    elec_req.clusterID    = 0x0B04;  /* Electrical Measurement */
+    elec_req.attr_number  = 6;
+    elec_req.attr_field   = elec_attrs;
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_zb_zcl_read_attr_cmd_req(&elec_req);
+    esp_zb_lock_release();
+
+    /* CurrentSummationDelivered (0x0000) + CurrentSummationReceived (0x0001) */
+    static uint16_t meter_attrs[] = {0x0000, 0x0001};
+    esp_zb_zcl_read_attr_cmd_t meter_req = {0};
+    meter_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
+    meter_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
+    meter_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    meter_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    meter_req.clusterID    = 0x0702; /* seMetering */
+    meter_req.attr_number  = 2;
+    meter_req.attr_field   = meter_attrs;
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_zb_zcl_read_attr_cmd_req(&meter_req);
+    esp_zb_lock_release();
+}
+
+esp_err_t esp_app_rainmaker_start_meter_polling(uint16_t short_address, uint8_t endpoint)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (node && node->poll_timer != NULL) {
+        ESP_LOGD(TAG, "[0x%04X EP%d] Polling already running — skipping", short_address, endpoint);
+        return ESP_OK;
+    }
+
+    plug_poll_ctx_t *ctx = malloc(sizeof(plug_poll_ctx_t));
+    if (!ctx) return ESP_ERR_NO_MEM;
+    ctx->short_addr = short_address;
+    ctx->endpoint   = endpoint;
+
+    esp_timer_handle_t timer;
+    esp_timer_create_args_t args = {
+        .callback        = meter_poll_timer_cb,
+        .arg             = ctx,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name            = "meter_poll",
+    };
+    esp_err_t err = esp_timer_create(&args, &timer);
+    if (err != ESP_OK) { free(ctx); return err; }
+    esp_timer_start_periodic(timer, PLUG_POLL_INTERVAL_MS * 1000ULL);
+
+    if (node) node->poll_timer = timer;
+
+    ESP_LOGI(TAG, "[0x%04X EP%d] Started energy meter polling (%ds interval)",
+             short_address, endpoint, PLUG_POLL_INTERVAL_MS / 1000);
+    return ESP_OK;
+}
+
 
 
 static void resume_device(void)
@@ -1360,7 +1539,9 @@ static void resume_device(void)
                     scale_req.clusterID    = 0x0B04;
                     scale_req.attr_number  = 6;
                     scale_req.attr_field   = scale_attrs;
+                    esp_zb_lock_acquire(portMAX_DELAY);
                     esp_zb_zcl_read_attr_cmd_req(&scale_req);
+                    esp_zb_lock_release();
                     /* Read genBasic manufacturer info */
                     static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
                     esp_zb_zcl_read_attr_cmd_t basic_req = {0};
@@ -1371,7 +1552,9 @@ static void resume_device(void)
                     basic_req.clusterID    = 0x0000;
                     basic_req.attr_number  = 3;
                     basic_req.attr_field   = basic_attrs;
+                    esp_zb_lock_acquire(portMAX_DELAY);
                     esp_zb_zcl_read_attr_cmd_req(&basic_req);
+                    esp_zb_lock_release();
                     /* Read plug settings: power_outage(0xd010), child_lock(0xd020), indicator(0xd030) */
                     static uint16_t plug_attrs[] = {0xd010, 0xd020, 0xd030};
                     esp_zb_zcl_read_attr_cmd_t plug_req = {0};
@@ -1382,7 +1565,9 @@ static void resume_device(void)
                     plug_req.clusterID    = 0xe001;
                     plug_req.attr_number  = 3;
                     plug_req.attr_field   = plug_attrs;
+                    esp_zb_lock_acquire(portMAX_DELAY);
                     esp_zb_zcl_read_attr_cmd_req(&plug_req);
+                    esp_zb_lock_release();
                     esp_app_rainmaker_start_plug_polling(device_addrs[i], endpoint);
                 }
             }
