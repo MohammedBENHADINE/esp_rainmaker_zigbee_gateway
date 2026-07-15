@@ -61,6 +61,7 @@
 #define PARAM_APPARENT_POWER "Apparent Power"
 #define PARAM_REACTIVE_POWER "Reactive Power"
 #define PARAM_POWER_FACTOR   "Power Factor"
+#define PARAM_BOARD_TEMP     "Board Temp (C)"
 
 static const char *TAG = "esp_app_rainmaker";
 
@@ -735,6 +736,11 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 PARAM_ENERGY_RECEIVED, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
             esp_rmaker_param_add_ui_type(per, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, per);
+
+            esp_rmaker_param_t *pbt = esp_rmaker_param_create(
+                PARAM_BOARD_TEMP, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
+            esp_rmaker_param_add_ui_type(pbt, ESP_RMAKER_UI_TEXT);
+            esp_rmaker_device_add_param(device, pbt);
         }
         break;
 
@@ -1256,6 +1262,16 @@ esp_err_t esp_app_rainmaker_update_energy_received(uint16_t short_address, uint8
     return ESP_OK;
 }
 
+esp_err_t esp_app_rainmaker_update_meter_temp(uint16_t short_address, uint8_t endpoint, float celsius)
+{
+    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
+    if (!node) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_BOARD_TEMP);
+    if (!p) return ESP_ERR_NOT_FOUND;
+    esp_rmaker_param_update_and_report(p, esp_rmaker_float(celsius));
+    return ESP_OK;
+}
+
 esp_err_t esp_app_rainmaker_update_apparent_power(uint16_t short_address, uint8_t endpoint, float va)
 {
     esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
@@ -1482,6 +1498,20 @@ static void meter_poll_timer_cb(void *arg)
     esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_read_attr_cmd_req(&meter_req);
     esp_zb_lock_release();
+
+    /* Temperature Measurement: MeasuredValue (0x0000) — BL0939 on-chip die temp */
+    static uint16_t temp_attr = 0x0000;
+    esp_zb_zcl_read_attr_cmd_t temp_req = {0};
+    temp_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
+    temp_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
+    temp_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    temp_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    temp_req.clusterID    = 0x0402; /* Temperature Measurement */
+    temp_req.attr_number  = 1;
+    temp_req.attr_field   = &temp_attr;
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_zb_zcl_read_attr_cmd_req(&temp_req);
+    esp_zb_lock_release();
 }
 
 esp_err_t esp_app_rainmaker_start_meter_polling(uint16_t short_address, uint8_t endpoint)
@@ -1569,6 +1599,22 @@ static void resume_device(void)
                     esp_zb_zcl_read_attr_cmd_req(&plug_req);
                     esp_zb_lock_release();
                     esp_app_rainmaker_start_plug_polling(device_addrs[i], endpoint);
+                }
+                /* Restart polling for energy meters */
+                if (type == ZB_DEVICE_TYPE_ENERGY_METER) {
+                    static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
+                    esp_zb_zcl_read_attr_cmd_t scale_req = {0};
+                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+                    scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+                    scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+                    scale_req.clusterID    = 0x0B04;
+                    scale_req.attr_number  = 6;
+                    scale_req.attr_field   = scale_attrs;
+                    esp_zb_lock_acquire(portMAX_DELAY);
+                    esp_zb_zcl_read_attr_cmd_req(&scale_req);
+                    esp_zb_lock_release();
+                    esp_app_rainmaker_start_meter_polling(device_addrs[i], endpoint);
                 }
             }
         }

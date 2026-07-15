@@ -74,6 +74,7 @@ esp_err_t esp_app_rainmaker_update_energy(uint16_t short_address, uint8_t endpoi
  * meaningful for devices that can export (our 2-channel CT meter); smart
  * plugs never populate this. */
 esp_err_t esp_app_rainmaker_update_energy_received(uint16_t short_address, uint8_t endpoint, float kwh);
+esp_err_t esp_app_rainmaker_update_meter_temp(uint16_t short_address, uint8_t endpoint, float celsius);
 
 /* Temperature update (°C, float) */
 esp_err_t esp_app_rainmaker_update_temperature(uint16_t short_address,

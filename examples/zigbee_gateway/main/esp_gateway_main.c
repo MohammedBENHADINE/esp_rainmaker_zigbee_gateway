@@ -778,6 +778,16 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             esp_app_rainmaker_update_energy_received(src_addr, src_ep, kwh);
         }
 
+        /* Temperature Measurement (cluster 0x0402, attr 0x0000) —
+         * BL0939 on-chip die temperature from energy meter TPS1 register.
+         * Unit: int16 in 0.01°C steps (e.g. 3410 = 34.10°C). */
+        else if (cluster == 0x0402 && var->attribute.id == 0x0000) {
+            int16_t raw = *(int16_t *)var->attribute.data.value;
+            float celsius = (float)raw / 100.0f;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Board Temp (poll): %.1f C", src_addr, src_ep, celsius);
+            esp_app_rainmaker_update_meter_temp(src_addr, src_ep, celsius);
+        }
+
         /* IAS Zone Type (cluster 0x0500, attr 0x0001) */
         else if (cluster == ESP_ZB_ZCL_CLUSTER_ID_IAS_ZONE &&
                  var->attribute.id == ESP_ZB_ZCL_ATTR_IAS_ZONE_ZONETYPE_ID) {
