@@ -61,6 +61,14 @@ esp_err_t esp_app_rainmaker_update_power_factor(uint16_t short_address, uint8_t 
  * esp_app_rainmaker_start_plug_polling() but also reads ReactivePower/
  * ApparentPower/PowerFactor and both Metering summation attributes
  * (Delivered + Received) instead of just the plug's 3+1. */
+/* Request AC scaling factors (Voltage/Current/Power multiplier+divisor)
+ * from a device. Sends immediately, then retries a bounded couple more
+ * times a few seconds apart purely during this boot-time window, then
+ * stops for good -- guards against a single dropped response without
+ * ever re-requesting on the recurring poll cycle. Call once at
+ * registration/resume for any device with cluster 0x0B04. */
+void esp_app_rainmaker_request_elec_scaling(uint16_t short_addr, uint8_t endpoint);
+
 esp_err_t esp_app_rainmaker_start_meter_polling(uint16_t short_address, uint8_t endpoint);
 
 /* Update a string setting param on plug (indicator_mode, power_outage_memory) */

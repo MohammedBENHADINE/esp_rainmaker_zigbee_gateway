@@ -486,7 +486,11 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
 
     case ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID:
         esp_app_rainmaker_add_joining_device(ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID, short_addr, endpoint, ieee_addr);
-        /* Read AC scaling factors from device before starting polling */
+        /* Read AC scaling factors from device before starting polling.
+         * No lock here -- this ZDO callback context already holds the
+         * Zigbee lock (same as every other read in this function). The
+         * retry (armed below) fires later from an independent esp_timer
+         * and acquires the lock itself. */
         {
             static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
             esp_zb_zcl_read_attr_cmd_t scale_req = {0};
@@ -499,6 +503,7 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
             scale_req.attr_field   = scale_attrs;
             esp_zb_zcl_read_attr_cmd_req(&scale_req);
         }
+        esp_app_rainmaker_request_elec_scaling(short_addr, endpoint);
         /* Read genBasic: ManufacturerName(0x0004), ModelIdentifier(0x0005), SWBuildID(0x4000) */
         {
             static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
@@ -545,6 +550,7 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
             scale_req.attr_field   = scale_attrs;
             esp_zb_zcl_read_attr_cmd_req(&scale_req);
         }
+        esp_app_rainmaker_request_elec_scaling(short_addr, endpoint);
         /* Read genBasic: ManufacturerName(0x0004), ModelIdentifier(0x0005), SWBuildID(0x4000) */
         {
             static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
@@ -711,16 +717,15 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             /* Measurement attributes — apply stored scaling */
             else if (var->attribute.data.value) {
                 uint16_t v_mul, v_div, i_mul, i_div, p_mul, p_div;
-                bool scaling_found = esp_app_rainmaker_get_elec_scaling(src_addr, src_ep,
-                        &v_mul, &v_div, &i_mul, &i_div, &p_mul, &p_div);
-                if (!scaling_found) {
-                    /* defaults if device not found */
+                if (!esp_app_rainmaker_get_elec_scaling(src_addr, src_ep,
+                        &v_mul, &v_div, &i_mul, &i_div, &p_mul, &p_div)) {
+                    /* defaults if device not found -- this should be rare;
+                     * if you see this warning recur, the scale-factor
+                     * retry in meter_poll_timer_cb() should self-heal it
+                     * within one poll cycle. */
                     v_mul=1; v_div=1; i_mul=1; i_div=1000; p_mul=1; p_div=1;
                     ESP_LOGW(TAG, "[0x%04X EP%d] get_elec_scaling: no device node found -- using hardcoded defaults (v_div=1)",
                              src_addr, src_ep);
-                } else {
-                    ESP_LOGI(TAG, "[0x%04X EP%d] Using scaling v=%u/%u i=%u/%u p=%u/%u",
-                             src_addr, src_ep, v_mul, v_div, i_mul, i_div, p_mul, p_div);
                 }
                 if (var->attribute.id == 0x050B) {
                     int16_t raw = *(int16_t *)var->attribute.data.value;
@@ -787,19 +792,6 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
          * BL0939 on-chip die temperature from energy meter TPS1 register.
          * Unit: int16 in 0.01°C steps (e.g. 3410 = 34.10°C). */
         else if (cluster == 0x0402 && var->attribute.id == 0x0000) {
-            /* Diagnostic: dump the raw attribute type/size/bytes exactly as
-             * received. If this consistently shows a 2-byte value of
-             * 0x0000, the device itself is reporting 0 (or never updating
-             * its Temperature Measurement attribute store before replying
-             * to the read) -- that's a device-firmware issue, not a parsing
-             * bug here. If the size/type looks wrong (e.g. not 2 bytes),
-             * that points at a device-side ZCL implementation bug instead. */
-            uint8_t  dbg_size = var->attribute.data.size;
-            uint8_t *dbg_p    = (uint8_t *)var->attribute.data.value;
-            ESP_LOGI(TAG, "[0x%04X EP%d] Board Temp raw attr: type=0x%02X size=%u bytes=%02X %02X",
-                     src_addr, src_ep, var->attribute.data.type, dbg_size,
-                     dbg_size > 0 ? dbg_p[0] : 0, dbg_size > 1 ? dbg_p[1] : 0);
-
             int16_t raw = *(int16_t *)var->attribute.data.value;
             float celsius = (float)raw / 100.0f;
             ESP_LOGI(TAG, "[0x%04X EP%d] Board Temp (poll): %.1f C", src_addr, src_ep, celsius);

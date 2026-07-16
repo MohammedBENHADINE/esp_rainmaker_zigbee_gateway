@@ -623,6 +623,7 @@ static esp_err_t write_cb(const esp_rmaker_device_t *device,
  * the earliest point in the file anything needs it. */
 static esp_rainmaker_gateway_joining_device_list_t *find_device(uint16_t short_address, uint8_t endpoint);
 static esp_rainmaker_gateway_joining_device_list_t *find_device_by_ieee(const uint8_t *ieee_addr, uint8_t endpoint);
+static void telemetry_stage_update(esp_rmaker_param_t *param, esp_rmaker_param_val_t val);
 
 static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                                                     uint16_t short_address,
@@ -1142,7 +1143,7 @@ esp_err_t esp_app_rainmaker_update_battery(uint16_t short_address, uint8_t endpo
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_BATTERY);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_int(percent));
+    telemetry_stage_update(p, esp_rmaker_int(percent));
     return ESP_OK;
 }
 
@@ -1376,7 +1377,7 @@ esp_err_t esp_app_rainmaker_update_onoff(uint16_t short_address, uint8_t endpoin
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, ESP_RMAKER_DEF_POWER_NAME);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_bool(state));
+    telemetry_stage_update(p, esp_rmaker_bool(state));
     return ESP_OK;
 }
 
@@ -1480,16 +1481,27 @@ esp_err_t esp_app_rainmaker_update_elec_scaling(uint16_t short_address, uint8_t 
     esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
     if (!node) return ESP_ERR_NOT_FOUND;
     if (value == 0) value = 1;  /* guard against divide-by-zero */
+    uint16_t *target = NULL;
     switch (attr_id) {
-    case 0x0600: node->elec_scale.voltage_multiplier = value; break;
-    case 0x0601: node->elec_scale.voltage_divisor    = value; break;
-    case 0x0602: node->elec_scale.current_multiplier = value; break;
-    case 0x0603: node->elec_scale.current_divisor    = value; break;
-    case 0x0604: node->elec_scale.power_multiplier   = value; break;
-    case 0x0605: node->elec_scale.power_divisor      = value; break;
+    case 0x0600: target = &node->elec_scale.voltage_multiplier; break;
+    case 0x0601: target = &node->elec_scale.voltage_divisor;    break;
+    case 0x0602: target = &node->elec_scale.current_multiplier; break;
+    case 0x0603: target = &node->elec_scale.current_divisor;    break;
+    case 0x0604: target = &node->elec_scale.power_multiplier;   break;
+    case 0x0605: target = &node->elec_scale.power_divisor;      break;
     }
-    ESP_LOGI("esp_app_rainmaker", "[0x%04X EP%d] Elec scale attr 0x%04X = %d",
-             short_address, endpoint, attr_id, value);
+    if (target) {
+        /* Only log on an actual change -- scale factors are re-requested
+         * every poll cycle now (for self-healing), so logging every
+         * confirmation of an unchanged value would spam the log forever.
+         * Real devices don't change their own scaling, so this fires once
+         * per device (when first learned) and then goes quiet. */
+        if (*target != value) {
+            ESP_LOGI("esp_app_rainmaker", "[0x%04X EP%d] Elec scale attr 0x%04X = %d",
+                     short_address, endpoint, attr_id, value);
+        }
+        *target = value;
+    }
     return ESP_OK;
 }
 
@@ -1514,7 +1526,7 @@ esp_err_t esp_app_rainmaker_update_temperature(uint16_t short_address, uint8_t e
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_TEMPERATURE);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(celsius));
+    telemetry_stage_update(p, esp_rmaker_float(celsius));
     /* Alert when temperature exceeds 35°C */
     if (celsius > 35.0f) {
         char alert[80];
@@ -1531,7 +1543,7 @@ esp_err_t esp_app_rainmaker_update_humidity(uint16_t short_address, uint8_t endp
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_HUMIDITY);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(percent));
+    telemetry_stage_update(p, esp_rmaker_float(percent));
     /* Alert when humidity exceeds 70% */
     if (percent > 70.0f) {
         char alert[80];
@@ -1644,28 +1656,11 @@ static void meter_poll_timer_cb(void *arg)
 {
     plug_poll_ctx_t *ctx = (plug_poll_ctx_t *)arg;
 
-    /* AC scaling factors (Voltage/Current/Power multiplier+divisor).
-     * These used to be requested ONLY ONCE, at registration time. If that
-     * single fire-and-forget request's response was ever lost (packet
-     * loss, device still settling right after join -- both plausible
-     * right at boot), the node stayed stuck on default scaling (v_div=1,
-     * producing exactly a 10x-too-high voltage reading) for the rest of
-     * the session with no way to recover. Re-requesting every poll cycle
-     * makes this self-heal within one cycle if it ever happens. The
-     * device's real scaling never changes, so this is a harmless resend,
-     * not wasted traffic in any meaningful sense. */
-    static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
-    esp_zb_zcl_read_attr_cmd_t scale_req = {0};
-    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
-    scale_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
-    scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
-    scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-    scale_req.clusterID    = 0x0B04;
-    scale_req.attr_number  = 6;
-    scale_req.attr_field   = scale_attrs;
-    esp_zb_lock_acquire(portMAX_DELAY);
-    esp_zb_zcl_read_attr_cmd_req(&scale_req);
-    esp_zb_lock_release();
+    /* AC scaling factors (Voltage/Current/Power multiplier+divisor) are
+     * requested ONLY at registration/resume (boot), not on every poll
+     * cycle -- real hardware scaling never changes at runtime. See
+     * esp_app_rainmaker_add_end_device() / resume_device() for the
+     * one-shot read this relies on. */
 
     static uint16_t elec_attrs[] = {0x0505, 0x0508, 0x050B, 0x0510};
     esp_zb_zcl_read_attr_cmd_t elec_req = {0};
@@ -1707,6 +1702,111 @@ static void meter_poll_timer_cb(void *arg)
     esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_read_attr_cmd_req(&temp_req);
     esp_zb_lock_release();
+}
+
+/* -----------------------------------------------------------------------
+ * Boot-time AC scaling factor request, with a short bounded retry.
+ *
+ * Scale factors (Voltage/Current/Power multiplier+divisor) are requested
+ * ONLY at registration/resume (boot) -- never on the recurring poll cycle,
+ * since real hardware scaling never changes at runtime and re-requesting
+ * forever was pure log/traffic noise once things were confirmed working.
+ *
+ * BUT a single fire-and-forget request has no protection if that one
+ * response is ever lost (packet loss, device still settling right after
+ * join -- both plausible right at boot) -- the node would stay stuck on
+ * default scaling (v_div=1, producing a 10x-too-high voltage reading) for
+ * the entire session with no way to recover.
+ *
+ * This sends the request immediately, then blindly resends it two more
+ * times a few seconds apart, purely during this boot-time window, then
+ * stops for good. Resending is harmless (idempotent -- same 6 attributes,
+ * same values every time), and three attempts within ~10 seconds of
+ * registration gives real protection against a single dropped packet
+ * without ever touching the 45s steady-state poll cycle. */
+#define SCALE_RETRY_COUNT       2  /* extra attempts beyond the first */
+#define SCALE_RETRY_DELAY_US    (4ULL * 1000ULL * 1000ULL)  /* 4s apart */
+
+typedef struct {
+    uint16_t short_addr;
+    uint8_t  endpoint;
+    uint8_t  attempts_left;
+    esp_timer_handle_t timer;
+} scale_retry_ctx_t;
+
+static void send_scale_read(uint16_t short_addr, uint8_t endpoint)
+{
+    static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
+    esp_zb_zcl_read_attr_cmd_t scale_req = {0};
+    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
+    scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
+    scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    scale_req.clusterID    = 0x0B04;
+    scale_req.attr_number  = 6;
+    scale_req.attr_field   = scale_attrs;
+    esp_zb_zcl_read_attr_cmd_req(&scale_req);
+}
+
+/* Only the retry sends go through here -- always fired from an
+ * independent esp_timer callback, which never already holds the Zigbee
+ * lock, so it's always correct for this to acquire it itself. */
+static void send_scale_read_locked(uint16_t short_addr, uint8_t endpoint)
+{
+    esp_zb_lock_acquire(portMAX_DELAY);
+    send_scale_read(short_addr, endpoint);
+    esp_zb_lock_release();
+}
+
+static void scale_retry_timer_cb(void *arg)
+{
+    scale_retry_ctx_t *ctx = (scale_retry_ctx_t *)arg;
+    send_scale_read_locked(ctx->short_addr, ctx->endpoint);
+    ctx->attempts_left--;
+    if (ctx->attempts_left == 0) {
+        /* Safe here: this is a ONE-SHOT timer, already stopped by the
+         * time its own callback runs (that's how one-shot timers work),
+         * so deleting it now is the documented-safe pattern. Deleting a
+         * PERIODIC timer from within its own callback -- what this used
+         * to do -- corrupts the timer service's internal heap-tracked
+         * state, since a periodic timer is still considered "active"
+         * (scheduled for its next period) while its callback executes.
+         * That was the actual cause of the heap-corruption crash this
+         * fixes (surfaced later, in an unrelated mDNS allocation, which
+         * is the classic symptom of corrupted allocator metadata). */
+        esp_timer_delete(ctx->timer);
+        free(ctx);
+    } else {
+        /* Re-arm as one-shot for the next attempt, instead of relying on
+         * periodic auto-repeat. */
+        esp_timer_start_once(ctx->timer, SCALE_RETRY_DELAY_US);
+    }
+}
+
+/* Arms the bounded boot-time retry ONLY -- does NOT send the first
+ * attempt. Callers differ on Zigbee-lock context (resume_device() runs
+ * in task context and must acquire the lock itself for its own first
+ * send; the live-join path in simple_desc_cb already runs with the lock
+ * held by its caller and must NOT acquire it again), so each call site
+ * keeps sending its own first attempt exactly as before, then calls this
+ * afterward to schedule the safety-net retries. */
+void esp_app_rainmaker_request_elec_scaling(uint16_t short_addr, uint8_t endpoint)
+{
+    if (SCALE_RETRY_COUNT == 0) return;
+
+    scale_retry_ctx_t *ctx = malloc(sizeof(scale_retry_ctx_t));
+    if (!ctx) return;  /* not fatal -- just skip the retry safety net */
+    ctx->short_addr     = short_addr;
+    ctx->endpoint       = endpoint;
+    ctx->attempts_left  = SCALE_RETRY_COUNT;
+
+    esp_timer_create_args_t args = {
+        .callback = scale_retry_timer_cb,
+        .arg      = ctx,
+        .name     = "scale_retry",
+    };
+    if (esp_timer_create(&args, &ctx->timer) != ESP_OK) { free(ctx); return; }
+    esp_timer_start_once(ctx->timer, SCALE_RETRY_DELAY_US);
 }
 
 esp_err_t esp_app_rainmaker_start_meter_polling(uint16_t short_address, uint8_t endpoint)
@@ -1755,19 +1855,13 @@ static void resume_device(void)
                 device_count++;
                 /* Start polling for mains-powered On/Off devices (smart plugs) */
                 if (type == ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID) {
-                    /* Read scaling factors from device */
-                    static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
-                    esp_zb_zcl_read_attr_cmd_t scale_req = {0};
-                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
-                    scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
-                    scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
-                    scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-                    scale_req.clusterID    = 0x0B04;
-                    scale_req.attr_number  = 6;
-                    scale_req.attr_field   = scale_attrs;
+                    /* Read scaling factors from device: first attempt now
+                     * (task context -- must acquire the lock ourselves),
+                     * then arm the bounded boot-time retry as a safety net. */
                     esp_zb_lock_acquire(portMAX_DELAY);
-                    esp_zb_zcl_read_attr_cmd_req(&scale_req);
+                    send_scale_read(short_addr, endpoint);
                     esp_zb_lock_release();
+                    esp_app_rainmaker_request_elec_scaling(short_addr, endpoint);
                     /* Read genBasic manufacturer info */
                     static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
                     esp_zb_zcl_read_attr_cmd_t basic_req = {0};
@@ -1798,18 +1892,10 @@ static void resume_device(void)
                 }
                 /* Restart polling for energy meters */
                 if (type == ZB_DEVICE_TYPE_ENERGY_METER) {
-                    static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
-                    esp_zb_zcl_read_attr_cmd_t scale_req = {0};
-                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
-                    scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
-                    scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
-                    scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-                    scale_req.clusterID    = 0x0B04;
-                    scale_req.attr_number  = 6;
-                    scale_req.attr_field   = scale_attrs;
                     esp_zb_lock_acquire(portMAX_DELAY);
-                    esp_zb_zcl_read_attr_cmd_req(&scale_req);
+                    send_scale_read(short_addr, endpoint);
                     esp_zb_lock_release();
+                    esp_app_rainmaker_request_elec_scaling(short_addr, endpoint);
                     esp_app_rainmaker_start_meter_polling(short_addr, endpoint);
                 }
             }
