@@ -17,6 +17,7 @@
 #include <esp_app_rainmaker.h>
 #include <iot_button.h>
 #include <esp_rmaker_utils.h>
+#include <math.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -40,10 +41,21 @@
 #define RESET_DELAY          2
 #define ZIGBEE_GATEWAY_INFO_PART_NAME  "nvs"
 #define ZIGBEE_GATEWAY_NAMESPACE       "zggw"
-#define ZIGBEE_GATEWAY_DEVICE_ENDPOINT_KEY "ep_%d"
-#define ZIGBEE_GATEWAY_DEVICE_TYPE_KEY     "type_%d"
+#define ZIGBEE_GATEWAY_DEVICE_TYPE_KEY     "type_%04x_%d"
 #define ZIGBEE_GATEWAY_DEVICE_ADDRS_KEY    "addr"
 #define ZIGBEE_MAX_DEVICE_COUNT  16
+
+/* device_addrs[] used to store bare short addresses, which silently
+ * collapsed multi-endpoint devices that share one short address (e.g. a
+ * 2-channel energy meter with EP1 + EP2 on the same node) into a single
+ * slot -- registering the second endpoint overwrote the first endpoint's
+ * NVS entry ("ep_<addr>"/"type_<addr>" were keyed by short_addr only),
+ * losing it on the next reboot. Pack (short_addr, endpoint) together so
+ * each endpoint gets its own slot and its own NVS key. */
+#define DEVICE_ADDR_SENTINEL     0xFFFFFFFFUL
+#define PACK_ADDR_EP(addr, ep)   (((uint32_t)(uint16_t)(addr) << 8) | (uint8_t)(ep))
+#define UNPACK_ADDR(v)           ((uint16_t)((v) >> 8))
+#define UNPACK_EP(v)             ((uint8_t)((v) & 0xFF))
 
 /* RainMaker parameter names */
 #define PARAM_DOOR_STATUS    "Door Status"
@@ -66,7 +78,7 @@
 static const char *TAG = "esp_app_rainmaker";
 
 static uint8_t  device_count = 0;
-static uint16_t device_addrs[ZIGBEE_MAX_DEVICE_COUNT];
+static uint32_t device_addrs[ZIGBEE_MAX_DEVICE_COUNT];
 static bool     home_mode = false;  /* when true, motion alerts are suppressed */
 
 esp_rmaker_device_t                    *zigbee_gw_device;
@@ -85,49 +97,40 @@ static esp_err_t app_gateway_store_device_info(uint16_t short_addr, uint8_t endp
     err = nvs_open_from_partition(ZIGBEE_GATEWAY_INFO_PART_NAME, ZIGBEE_GATEWAY_NAMESPACE,
                                   NVS_READWRITE, &handle);
     ESP_RETURN_ON_ERROR(err, TAG, "NVS open failed");
-    char key[16];
-    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_ENDPOINT_KEY, short_addr);
-    nvs_set_blob(handle, key, &endpoint, sizeof(endpoint));
-    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_TYPE_KEY, short_addr);
+    char key[24];
+    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_TYPE_KEY, short_addr, endpoint);
     nvs_set_blob(handle, key, &device_type, sizeof(device_type));
     nvs_commit(handle);
     nvs_close(handle);
     return ESP_OK;
 }
 
-static esp_err_t app_gateway_remove_device_info(uint16_t short_addr)
+static esp_err_t app_gateway_remove_device_info(uint16_t short_addr, uint8_t endpoint)
 {
     esp_err_t err;
     nvs_handle_t handle;
     err = nvs_open_from_partition(ZIGBEE_GATEWAY_INFO_PART_NAME, ZIGBEE_GATEWAY_NAMESPACE,
                                   NVS_READWRITE, &handle);
     if (err != ESP_OK) return err;
-    char key[16];
-    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_ENDPOINT_KEY, short_addr);
-    nvs_erase_key(handle, key);
-    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_TYPE_KEY, short_addr);
+    char key[24];
+    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_TYPE_KEY, short_addr, endpoint);
     nvs_erase_key(handle, key);
     nvs_commit(handle);
     nvs_close(handle);
     return ESP_OK;
 }
 
-static esp_err_t app_gateway_read_device_info(uint16_t short_addr, uint8_t *endpoint, uint16_t *device_type)
+static esp_err_t app_gateway_read_device_info(uint16_t short_addr, uint8_t endpoint, uint16_t *device_type)
 {
     esp_err_t err;
     nvs_handle_t handle;
     err = nvs_open_from_partition(ZIGBEE_GATEWAY_INFO_PART_NAME, ZIGBEE_GATEWAY_NAMESPACE,
                                   NVS_READONLY, &handle);
     if (err != ESP_OK) return err;
-    char key[16];
-    size_t len = sizeof(*endpoint);
-    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_ENDPOINT_KEY, short_addr);
-    err = nvs_get_blob(handle, key, endpoint, &len);
-    if (err != ESP_OK) goto close;
-    len = sizeof(*device_type);
-    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_TYPE_KEY, short_addr);
+    char key[24];
+    size_t len = sizeof(*device_type);
+    snprintf(key, sizeof(key), ZIGBEE_GATEWAY_DEVICE_TYPE_KEY, short_addr, endpoint);
     err = nvs_get_blob(handle, key, device_type, &len);
-close:
     nvs_close(handle);
     return err;
 }
@@ -153,8 +156,17 @@ static esp_err_t app_gateway_read_device_addrs(void)
                                   NVS_READONLY, &handle);
     if (err != ESP_OK) return err;
     size_t len = sizeof(device_addrs);
-    nvs_get_blob(handle, ZIGBEE_GATEWAY_DEVICE_ADDRS_KEY, device_addrs, &len);
+    err = nvs_get_blob(handle, ZIGBEE_GATEWAY_DEVICE_ADDRS_KEY, device_addrs, &len);
     nvs_close(handle);
+    if (err != ESP_OK || len != sizeof(device_addrs)) {
+        /* Missing, or wrong size -- e.g. upgrading from older firmware
+         * that stored bare 16-bit short addresses instead of packed
+         * (addr,endpoint) pairs. Don't risk decoding old/partial bytes
+         * into bogus entries -- start with a clean slate. Previously
+         * joined devices simply need to rejoin once after this update. */
+        for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) device_addrs[i] = DEVICE_ADDR_SENTINEL;
+        return ESP_FAIL;
+    }
     return ESP_OK;
 }
 
@@ -522,13 +534,13 @@ static esp_err_t zigbee_device_write_cb(const esp_rmaker_device_t *device,
             if (curr->zigbee_info.short_addr == info.short_addr &&
                 curr->zigbee_info.endpoint   == info.endpoint) {
                 for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) {
-                    if (device_addrs[i] == info.short_addr) {
-                        device_addrs[i] = 0xFFFE; break;
+                    if (device_addrs[i] == PACK_ADDR_EP(info.short_addr, info.endpoint)) {
+                        device_addrs[i] = DEVICE_ADDR_SENTINEL; break;
                     }
                 }
                 device_count--;
                 app_gateway_store_device_addrs();
-                app_gateway_remove_device_info(info.short_addr);
+                app_gateway_remove_device_info(info.short_addr, info.endpoint);
 
                 /* Remove from node — do NOT call esp_rmaker_device_delete()
                  * here because we are inside the device's own write callback;
@@ -891,13 +903,24 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
     end_device_list       = node;
 
     esp_rmaker_device_add_cb(device, zigbee_device_write_cb, NULL);
-    esp_rmaker_node_add_device(esp_rmaker_get_node(), device);
+    if (esp_rmaker_node_add_device(esp_rmaker_get_node(), device) != ESP_OK) {
+        /* Device object was created locally but never actually attached
+         * to the RainMaker node (e.g. name collision) -- its params would
+         * never reach the cloud even though polling/etc. would still run
+         * against it. Undo the link and bail instead of leaving a
+         * phantom device behind. */
+        ESP_LOGE(TAG, "[0x%04X EP%d] Failed to add device '%s' to node -- aborting registration",
+                 short_address, endpoint, esp_rmaker_device_get_name(device));
+        end_device_list = node->next;
+        free(node);
+        return ESP_FAIL;
+    }
 
     if (storage) {
         bool found_slot = false;
         for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) {
-            if (device_addrs[i] == 0xFFFE) {
-                device_addrs[i] = short_address;
+            if (device_addrs[i] == DEVICE_ADDR_SENTINEL) {
+                device_addrs[i] = PACK_ADDR_EP(short_address, endpoint);
                 found_slot = true;
                 break;
             }
@@ -914,11 +937,17 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
  * Public: add joining device
  * --------------------------------------------------------------------- */
 
+/* Defined further down in this file; forward-declared here since
+ * esp_app_rainmaker_add_joining_device() (right below) needs them. */
+static esp_rainmaker_gateway_joining_device_list_t *find_device(uint16_t short_address, uint8_t endpoint);
+static esp_rainmaker_gateway_joining_device_list_t *find_device_by_ieee(const uint8_t *ieee_addr, uint8_t endpoint);
+
 esp_err_t esp_app_rainmaker_add_joining_device(uint16_t device_type,
                                                 uint16_t short_address,
-                                                uint8_t  endpoint)
+                                                uint8_t  endpoint,
+                                                const uint8_t *ieee_addr)
 {
-    /* Already exists? */
+    /* Already exists under this exact (short_addr, endpoint)? */
     for (esp_rainmaker_gateway_joining_device_list_t *c = end_device_list; c; c = c->next) {
         if (c->zigbee_info.short_addr == short_address &&
             c->zigbee_info.endpoint   == endpoint) {
@@ -926,8 +955,52 @@ esp_err_t esp_app_rainmaker_add_joining_device(uint16_t device_type,
             return ESP_OK;
         }
     }
+
+    /* Same physical device (same IEEE addr, same endpoint) already known
+     * under a DIFFERENT short address? Zigbee short addresses are not
+     * permanent -- a reset, dropped association, or re-pair attempt can
+     * get a device a brand-new one. Without this check that shows up as
+     * a duplicate "ghost" device under the new address while the old
+     * entry silently stops updating forever. Migrate in place instead. */
+    esp_rainmaker_gateway_joining_device_list_t *existing = find_device_by_ieee(ieee_addr, endpoint);
+    if (existing) {
+        uint16_t old_addr = existing->zigbee_info.short_addr;
+        ESP_LOGI(TAG, "[EP%d] Device rejoined with new short address 0x%04X (was 0x%04X) — "
+                      "updating existing device in place, not duplicating",
+                 endpoint, short_address, old_addr);
+
+        for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) {
+            if (device_addrs[i] == PACK_ADDR_EP(old_addr, endpoint)) {
+                device_addrs[i] = PACK_ADDR_EP(short_address, endpoint);
+                break;
+            }
+        }
+        app_gateway_remove_device_info(old_addr, endpoint);
+        app_gateway_store_device_info(short_address, endpoint, existing->device_type);
+        app_gateway_store_device_addrs();
+
+        /* Any running poll timer captured the OLD short address by value
+         * inside its own context struct -- stop it here rather than let
+         * it keep polling a dead address. The discovery flow that led to
+         * this call already re-reads scaling/basic info and will kick
+         * off fresh polling under the new address right after. */
+        if (existing->poll_timer) {
+            esp_timer_stop(existing->poll_timer);
+            esp_timer_delete(existing->poll_timer);
+            existing->poll_timer = NULL;
+        }
+
+        existing->zigbee_info.short_addr = short_address;
+        esp_rmaker_report_node_details();
+        return ESP_OK;
+    }
+
     esp_err_t err = esp_app_rainmaker_add_end_device(device_type, short_address, endpoint, true);
     if (err == ESP_OK) {
+        if (ieee_addr) {
+            esp_rainmaker_gateway_joining_device_list_t *n = find_device(short_address, endpoint);
+            if (n) memcpy(n->zigbee_info.ieee_addr, ieee_addr, sizeof(esp_zb_ieee_addr_t));
+        }
         esp_rmaker_report_node_details();
         ESP_LOGI(TAG, "Added device 0x%04X EP%d type=0x%04X", short_address, endpoint, device_type);
 #if CONFIG_M5STACK_ZIGBEE_GATEWAY_BOARD
@@ -953,13 +1026,13 @@ esp_err_t esp_app_rainmaker_remove_device(uint16_t short_address, uint8_t endpoi
             /* Do not call esp_rmaker_device_delete — may be called from
              * within a callback context; node_remove is sufficient */
             for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) {
-                if (device_addrs[i] == short_address) {
-                    device_addrs[i] = 0xFFFE; break;
+                if (device_addrs[i] == PACK_ADDR_EP(short_address, endpoint)) {
+                    device_addrs[i] = DEVICE_ADDR_SENTINEL; break;
                 }
             }
             device_count--;
             app_gateway_store_device_addrs();
-            app_gateway_remove_device_info(short_address);
+            app_gateway_remove_device_info(short_address, endpoint);
             if (pre) pre->next = curr->next;
             else      end_device_list = curr->next;
             free(curr);
@@ -978,6 +1051,25 @@ find_device(uint16_t short_address, uint8_t endpoint)
     for (esp_rainmaker_gateway_joining_device_list_t *c = end_device_list; c; c = c->next) {
         if (c->zigbee_info.short_addr == short_address &&
             c->zigbee_info.endpoint   == endpoint) return c;
+    }
+    return NULL;
+}
+
+/* Look up a device by IEEE (long/MAC) address + endpoint, ignoring short
+ * address. IEEE addresses are the only permanent per-device identifier
+ * in Zigbee; short addresses can and do change (device reset, dropped
+ * association, re-pair attempt, etc.), so this is what lets us recognize
+ * "same physical device, new short address" instead of registering a
+ * duplicate. */
+static esp_rainmaker_gateway_joining_device_list_t *
+find_device_by_ieee(const uint8_t *ieee_addr, uint8_t endpoint)
+{
+    if (!ieee_addr) return NULL;
+    for (esp_rainmaker_gateway_joining_device_list_t *c = end_device_list; c; c = c->next) {
+        if (c->zigbee_info.endpoint == endpoint &&
+            memcmp(c->zigbee_info.ieee_addr, ieee_addr, sizeof(esp_zb_ieee_addr_t)) == 0) {
+            return c;
+        }
     }
     return NULL;
 }
@@ -1178,6 +1270,86 @@ esp_err_t esp_app_rainmaker_flush_pending_writes(uint16_t short_address, uint8_t
     return ESP_OK;
 }
 
+/* -----------------------------------------------------------------------
+ * Batched telemetry reporting
+ *
+ * ESP RainMaker rate-limits MQTT publishes per node ("MQTT Budget").
+ * esp_rmaker_param_update_and_report() triggers one publish PER CALL.
+ * A single energy-meter poll touches ~8 params (V, I, P, S, Q, PF, two
+ * energy counters, temp); with two endpoints polling every 45s that is
+ * 16-18 individual publishes within a few hundred ms -- comfortably
+ * enough to blow the budget and get messages dropped (the "Out of MQTT
+ * Budget. Dropping publish message." lines). Adding more sensors will
+ * only make this worse.
+ *
+ * Fix: polled telemetry is staged locally with esp_rmaker_param_update()
+ * (updates the value, does NOT publish), and a short debounce timer
+ * flushes everything with a single esp_rmaker_param_update_and_report()
+ * call. Reporting any one param flushes every param on the whole node
+ * that has a pending-but-unreported change -- not just the one you pass
+ * in -- so this collapses N pending changes (across every device on the
+ * node, not just one endpoint) into a single MQTT publish.
+ *
+ * Event-driven / low-latency params (On/Off confirmation, IAS motion,
+ * battery %, etc.) intentionally keep calling
+ * esp_rmaker_param_update_and_report() directly further down in this
+ * file and are NOT routed through this path -- those need to reach the
+ * cloud immediately, not after a debounce window.
+ * --------------------------------------------------------------------- */
+#define TELEMETRY_FLUSH_DELAY_US  (700ULL * 1000ULL)  /* debounce window */
+
+static esp_timer_handle_t     s_telemetry_flush_timer   = NULL;
+static esp_rmaker_param_t    *s_last_staged_param        = NULL;
+static esp_rmaker_param_val_t s_last_staged_val;
+
+static void telemetry_flush_timer_cb(void *arg)
+{
+    if (s_last_staged_param) {
+        esp_rmaker_param_update_and_report(s_last_staged_param, s_last_staged_val);
+        s_last_staged_param = NULL;
+    }
+}
+
+/* Stage a polled telemetry value locally and (re)arm the debounce flush.
+ * Use this instead of esp_rmaker_param_update_and_report() for
+ * high-frequency polled values (electrical measurements, energy, temp). */
+static void telemetry_stage_update(esp_rmaker_param_t *param, esp_rmaker_param_val_t val)
+{
+    if (!param) return;
+
+    if (!s_telemetry_flush_timer) {
+        esp_timer_create_args_t args = {
+            .callback = telemetry_flush_timer_cb,
+            .name     = "telemetry_flush",
+        };
+        if (esp_timer_create(&args, &s_telemetry_flush_timer) != ESP_OK) {
+            /* Couldn't create the debounce timer -- report immediately
+             * rather than silently losing the update. */
+            esp_rmaker_param_update_and_report(param, val);
+            return;
+        }
+    }
+
+    esp_rmaker_param_update(param, val);
+    s_last_staged_param = param;
+    s_last_staged_val   = val;
+
+    if (!esp_timer_is_active(s_telemetry_flush_timer)) {
+        esp_timer_start_once(s_telemetry_flush_timer, TELEMETRY_FLUSH_DELAY_US);
+    }
+}
+
+/* Round to N decimal places. Reduces (but, being float32, cannot fully
+ * eliminate) the display noise RainMaker's JSON serializer exposes on
+ * values like 924.6 -- most 1-decimal values simply aren't exactly
+ * representable in a 32-bit float, so occasional 5th-decimal noise
+ * ("924.60002") can still appear. That residual noise is a cosmetic
+ * float32/JSON-formatting artifact, not a measurement error, and the
+ * phone app's own UI rounds for display regardless. */
+static inline float round1(float v) { return roundf(v * 10.0f) / 10.0f; }
+static inline float round2(float v) { return roundf(v * 100.0f) / 100.0f; }
+static inline float round3(float v) { return roundf(v * 1000.0f) / 1000.0f; }
+
 esp_err_t esp_app_rainmaker_update_onoff(uint16_t short_address, uint8_t endpoint, bool state)
 {
     esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
@@ -1194,7 +1366,7 @@ esp_err_t esp_app_rainmaker_update_power(uint16_t short_address, uint8_t endpoin
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, "Active Power");
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(watts));
+    telemetry_stage_update(p, esp_rmaker_float(round1(watts)));
     return ESP_OK;
 }
 
@@ -1204,7 +1376,7 @@ esp_err_t esp_app_rainmaker_update_current(uint16_t short_address, uint8_t endpo
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, "Current");
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(amps));
+    telemetry_stage_update(p, esp_rmaker_float(round3(amps)));
     return ESP_OK;
 }
 
@@ -1214,7 +1386,7 @@ esp_err_t esp_app_rainmaker_update_voltage(uint16_t short_address, uint8_t endpo
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, "Voltage");
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(volts));
+    telemetry_stage_update(p, esp_rmaker_float(round1(volts)));
     return ESP_OK;
 }
 
@@ -1248,7 +1420,7 @@ esp_err_t esp_app_rainmaker_update_energy(uint16_t short_address, uint8_t endpoi
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_ENERGY);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(kwh));
+    telemetry_stage_update(p, esp_rmaker_float(round2(kwh)));
     return ESP_OK;
 }
 
@@ -1258,7 +1430,7 @@ esp_err_t esp_app_rainmaker_update_energy_received(uint16_t short_address, uint8
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_ENERGY_RECEIVED);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(kwh));
+    telemetry_stage_update(p, esp_rmaker_float(round2(kwh)));
     return ESP_OK;
 }
 
@@ -1268,7 +1440,7 @@ esp_err_t esp_app_rainmaker_update_meter_temp(uint16_t short_address, uint8_t en
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_BOARD_TEMP);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(celsius));
+    telemetry_stage_update(p, esp_rmaker_float(round1(celsius)));
     return ESP_OK;
 }
 
@@ -1278,7 +1450,7 @@ esp_err_t esp_app_rainmaker_update_apparent_power(uint16_t short_address, uint8_
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_APPARENT_POWER);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(va));
+    telemetry_stage_update(p, esp_rmaker_float(round1(va)));
     return ESP_OK;
 }
 
@@ -1288,7 +1460,7 @@ esp_err_t esp_app_rainmaker_update_reactive_power(uint16_t short_address, uint8_
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_REACTIVE_POWER);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(var_q));
+    telemetry_stage_update(p, esp_rmaker_float(round1(var_q)));
     return ESP_OK;
 }
 
@@ -1298,7 +1470,7 @@ esp_err_t esp_app_rainmaker_update_power_factor(uint16_t short_address, uint8_t 
     if (!node) return ESP_ERR_NOT_FOUND;
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_POWER_FACTOR);
     if (!p) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_update_and_report(p, esp_rmaker_float(pf));
+    telemetry_stage_update(p, esp_rmaker_float(round2(pf)));
     return ESP_OK;
 }
 
@@ -1551,18 +1723,19 @@ static void resume_device(void)
 {
     app_gateway_read_device_addrs();
     for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) {
-        if (device_addrs[i] != 0xFFFE) {
-            uint8_t  endpoint = 0;
-            uint16_t type     = 0;
-            if (app_gateway_read_device_info(device_addrs[i], &endpoint, &type) == ESP_OK &&
-                esp_app_rainmaker_add_end_device(type, device_addrs[i], endpoint, false) == ESP_OK) {
+        if (device_addrs[i] != DEVICE_ADDR_SENTINEL) {
+            uint16_t short_addr = UNPACK_ADDR(device_addrs[i]);
+            uint8_t  endpoint   = UNPACK_EP(device_addrs[i]);
+            uint16_t type       = 0;
+            if (app_gateway_read_device_info(short_addr, endpoint, &type) == ESP_OK &&
+                esp_app_rainmaker_add_end_device(type, short_addr, endpoint, false) == ESP_OK) {
                 device_count++;
                 /* Start polling for mains-powered On/Off devices (smart plugs) */
                 if (type == ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID) {
                     /* Read scaling factors from device */
                     static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
                     esp_zb_zcl_read_attr_cmd_t scale_req = {0};
-                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
                     scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
                     scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
                     scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
@@ -1575,7 +1748,7 @@ static void resume_device(void)
                     /* Read genBasic manufacturer info */
                     static uint16_t basic_attrs[] = {0x0004, 0x0005, 0x4000};
                     esp_zb_zcl_read_attr_cmd_t basic_req = {0};
-                    basic_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    basic_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
                     basic_req.zcl_basic_cmd.dst_endpoint          = endpoint;
                     basic_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
                     basic_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
@@ -1588,7 +1761,7 @@ static void resume_device(void)
                     /* Read plug settings: power_outage(0xd010), child_lock(0xd020), indicator(0xd030) */
                     static uint16_t plug_attrs[] = {0xd010, 0xd020, 0xd030};
                     esp_zb_zcl_read_attr_cmd_t plug_req = {0};
-                    plug_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    plug_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
                     plug_req.zcl_basic_cmd.dst_endpoint          = endpoint;
                     plug_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
                     plug_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
@@ -1598,13 +1771,13 @@ static void resume_device(void)
                     esp_zb_lock_acquire(portMAX_DELAY);
                     esp_zb_zcl_read_attr_cmd_req(&plug_req);
                     esp_zb_lock_release();
-                    esp_app_rainmaker_start_plug_polling(device_addrs[i], endpoint);
+                    esp_app_rainmaker_start_plug_polling(short_addr, endpoint);
                 }
                 /* Restart polling for energy meters */
                 if (type == ZB_DEVICE_TYPE_ENERGY_METER) {
                     static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
                     esp_zb_zcl_read_attr_cmd_t scale_req = {0};
-                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = device_addrs[i];
+                    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = short_addr;
                     scale_req.zcl_basic_cmd.dst_endpoint          = endpoint;
                     scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
                     scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
@@ -1614,7 +1787,7 @@ static void resume_device(void)
                     esp_zb_lock_acquire(portMAX_DELAY);
                     esp_zb_zcl_read_attr_cmd_req(&scale_req);
                     esp_zb_lock_release();
-                    esp_app_rainmaker_start_meter_polling(device_addrs[i], endpoint);
+                    esp_app_rainmaker_start_meter_polling(short_addr, endpoint);
                 }
             }
         }
@@ -1705,7 +1878,7 @@ void esp_app_rainmaker_main(void)
 
     esp_rmaker_node_add_device(node, zigbee_gw_device);
 
-    for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) device_addrs[i] = 0xFFFE;
+    for (int i = 0; i < ZIGBEE_MAX_DEVICE_COUNT; i++) device_addrs[i] = DEVICE_ADDR_SENTINEL;
 
     esp_rmaker_ota_enable_default();
     esp_rmaker_timezone_service_enable();

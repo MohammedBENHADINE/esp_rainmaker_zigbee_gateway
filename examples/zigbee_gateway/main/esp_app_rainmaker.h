@@ -13,10 +13,17 @@
 
 void      esp_app_rainmaker_main(void);
 
-/* Register a newly joined device — device_type is one of ESP_ZB_HA_* or ZB_DEVICE_TYPE_* */
+/* Register a newly joined device — device_type is one of ESP_ZB_HA_* or ZB_DEVICE_TYPE_*.
+ * ieee_addr (8 bytes, may be NULL if unavailable/not applicable) is used to
+ * detect a device rejoining under a new short address -- Zigbee short
+ * addresses are not permanent, so without this a rejoining device would
+ * be registered as a brand-new duplicate ("ghost") while its old entry
+ * goes stale. Pass NULL only for in-place type reclassification of an
+ * already-known (short_addr, endpoint), where no rejoin has occurred. */
 esp_err_t esp_app_rainmaker_add_joining_device(uint16_t device_type,
                                                 uint16_t short_address,
-                                                uint8_t  endpoint);
+                                                uint8_t  endpoint,
+                                                const uint8_t *ieee_addr);
 
 /* IAS zone update (door open/close, PIR motion) */
 esp_err_t esp_app_rainmaker_update_ias_param(uint16_t short_address,

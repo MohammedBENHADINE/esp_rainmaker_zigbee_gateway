@@ -77,11 +77,14 @@ static uint16_t detect_device_type(const esp_zb_af_simple_desc_1_1_t *desc)
     /* PIR + LUX: IAS zone AND illuminance */
     if (has_ias && has_lux)  return ZB_DEVICE_TYPE_PIR_LUX;
 
-    /* Temp + Humidity sensor */
-    if (has_temp && has_humi) return ZB_DEVICE_TYPE_TEMP_HUMIDITY;
+    /* Temp + Humidity sensor. Excludes elec/metering devices: our
+     * 2-channel energy meter also exposes Temperature Measurement
+     * (0x0402) for its own board temp, which used to get caught here
+     * before the elec/metering check further down was ever reached. */
+    if (has_temp && has_humi && !has_elec && !has_metering) return ZB_DEVICE_TYPE_TEMP_HUMIDITY;
 
-    /* Temp only */
-    if (has_temp)             return ZB_DEVICE_TYPE_TEMP_HUMIDITY;
+    /* Temp only — same exclusion as above */
+    if (has_temp && !has_elec && !has_metering) return ZB_DEVICE_TYPE_TEMP_HUMIDITY;
 
     /* Door / window sensor: IAS zone only */
     if (has_ias)              return ESP_ZB_HA_IAS_ZONE_ID;
@@ -342,6 +345,8 @@ static void active_ep_cb(esp_zb_zdp_status_t zdo_status,
      * Skip endpoint 0 (ZDO) and 242 (Green Power), same convention as
      * esp_zb_discovery.c. */
     uint16_t short_addr = device->short_addr;
+    esp_zb_ieee_addr_t ieee_addr;
+    memcpy(ieee_addr, device->ieee_addr, sizeof(esp_zb_ieee_addr_t));
     free(device);
     device = NULL;
 
@@ -359,6 +364,7 @@ static void active_ep_cb(esp_zb_zdp_status_t zdo_status,
         memset(ep_device, 0, sizeof(device_params_t));
         ep_device->short_addr = short_addr;
         ep_device->endpoint   = ep;
+        memcpy(ep_device->ieee_addr, ieee_addr, sizeof(esp_zb_ieee_addr_t));
         esp_zb_zdo_simple_desc_req_param_t req = {
             .addr_of_interest = short_addr,
             .endpoint         = ep,
@@ -391,6 +397,8 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
     device_params_t *device = (device_params_t *)user_ctx;
     uint16_t short_addr = device->short_addr;
     uint8_t  endpoint   = device->endpoint;
+    esp_zb_ieee_addr_t ieee_addr;
+    memcpy(ieee_addr, device->ieee_addr, sizeof(esp_zb_ieee_addr_t));
 
     if (zdo_status != ESP_ZB_ZDP_STATUS_SUCCESS) {
         ESP_LOGW(TAG, "[0x%04X EP%d] Simple desc failed (status=%d)", short_addr, endpoint, zdo_status);
@@ -437,7 +445,7 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
             ESP_LOGI(TAG, "[DISC 0x%04X EP%d]   probing %s", short_addr, endpoint, probes[p].name);
         }
         esp_app_rainmaker_add_joining_device(ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID,
-                                             short_addr, endpoint);
+                                             short_addr, endpoint, ieee_addr);
         esp_app_rainmaker_start_plug_polling(short_addr, endpoint);
         free(device);
         return;
@@ -487,7 +495,7 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
     switch (detected) {
 
     case ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID:
-        esp_app_rainmaker_add_joining_device(ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID, short_addr, endpoint);
+        esp_app_rainmaker_add_joining_device(ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID, short_addr, endpoint, ieee_addr);
         /* Read AC scaling factors from device before starting polling */
         {
             static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
@@ -531,7 +539,7 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
         break;
 
     case ZB_DEVICE_TYPE_ENERGY_METER:
-        esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_ENERGY_METER, short_addr, endpoint);
+        esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_ENERGY_METER, short_addr, endpoint, ieee_addr);
         /* Read AC scaling factors from device before starting polling —
          * same read as the smart-plug path; a meter with no relay still
          * needs these to interpret RMSVoltage/RMSCurrent/ActivePower. */
@@ -565,12 +573,12 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
 
     case ESP_ZB_HA_IAS_ZONE_ID:
         esp_zigbee_write_ias_cie_address(short_addr, endpoint);
-        esp_app_rainmaker_add_joining_device(ESP_ZB_HA_IAS_ZONE_ID, short_addr, endpoint);
+        esp_app_rainmaker_add_joining_device(ESP_ZB_HA_IAS_ZONE_ID, short_addr, endpoint, ieee_addr);
         break;
 
     case ZB_DEVICE_TYPE_PIR_LUX:
         esp_zigbee_write_ias_cie_address(short_addr, endpoint);
-        esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_PIR_LUX, short_addr, endpoint);
+        esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_PIR_LUX, short_addr, endpoint, ieee_addr);
         /* Read current sensitivity (attr 0x0013) and keep_time (attr 0xF001)
          * from cluster 0x0500 so RainMaker shows correct values on join.
          * Z2M confirmed: these are ZCL attrs on ssIasZone, not Tuya DPs. */
@@ -589,7 +597,7 @@ static void simple_desc_cb(esp_zb_zdp_status_t zdo_status,
         break;
 
     case ZB_DEVICE_TYPE_TEMP_HUMIDITY:
-        esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_TEMP_HUMIDITY, short_addr, endpoint);
+        esp_app_rainmaker_add_joining_device(ZB_DEVICE_TYPE_TEMP_HUMIDITY, short_addr, endpoint, ieee_addr);
         break;
 
     default:
@@ -782,6 +790,19 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
          * BL0939 on-chip die temperature from energy meter TPS1 register.
          * Unit: int16 in 0.01°C steps (e.g. 3410 = 34.10°C). */
         else if (cluster == 0x0402 && var->attribute.id == 0x0000) {
+            /* Diagnostic: dump the raw attribute type/size/bytes exactly as
+             * received. If this consistently shows a 2-byte value of
+             * 0x0000, the device itself is reporting 0 (or never updating
+             * its Temperature Measurement attribute store before replying
+             * to the read) -- that's a device-firmware issue, not a parsing
+             * bug here. If the size/type looks wrong (e.g. not 2 bytes),
+             * that points at a device-side ZCL implementation bug instead. */
+            uint8_t  dbg_size = var->attribute.data.size;
+            uint8_t *dbg_p    = (uint8_t *)var->attribute.data.value;
+            ESP_LOGI(TAG, "[0x%04X EP%d] Board Temp raw attr: type=0x%02X size=%u bytes=%02X %02X",
+                     src_addr, src_ep, var->attribute.data.type, dbg_size,
+                     dbg_size > 0 ? dbg_p[0] : 0, dbg_size > 1 ? dbg_p[1] : 0);
+
             int16_t raw = *(int16_t *)var->attribute.data.value;
             float celsius = (float)raw / 100.0f;
             ESP_LOGI(TAG, "[0x%04X EP%d] Board Temp (poll): %.1f C", src_addr, src_ep, celsius);
@@ -808,7 +829,7 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
                          src_addr, src_ep, reclassified);
                 esp_app_rainmaker_remove_device(src_addr, src_ep);
                 esp_zigbee_write_ias_cie_address(src_addr, src_ep);
-                esp_app_rainmaker_add_joining_device(reclassified, src_addr, src_ep);
+                esp_app_rainmaker_add_joining_device(reclassified, src_addr, src_ep, NULL);
             }
         }
 
@@ -1125,8 +1146,10 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
             };
             device_params_t *device = (device_params_t *)malloc(sizeof(device_params_t));
             if (device) {
+                memset(device, 0, sizeof(*device));
                 device->short_addr = addr;
                 device->endpoint   = 0;  /* will be filled per endpoint */
+                memcpy(device->ieee_addr, dev_annce_params->ieee_addr, sizeof(esp_zb_ieee_addr_t));
                 esp_zb_zdo_active_ep_req(&ep_req, active_ep_cb, (void *)device);
             }
         }
