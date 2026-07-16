@@ -250,16 +250,6 @@ static esp_err_t zb_attribute_report_handler(const esp_zb_zcl_report_attr_messag
             float volts = (float)raw * v_mul / v_div;
             ESP_LOGI(TAG, "[0x%04X EP%d] Voltage: %.1f V", src_addr, src_ep, volts);
             esp_app_rainmaker_update_voltage(src_addr, src_ep, volts);
-        } else if (attr_id == 0x050E) {
-            int16_t raw = *(int16_t *)val;
-            float var_q = (float)raw * p_mul / p_div;
-            ESP_LOGI(TAG, "[0x%04X EP%d] Reactive Power: %.1f VAr", src_addr, src_ep, var_q);
-            esp_app_rainmaker_update_reactive_power(src_addr, src_ep, var_q);
-        } else if (attr_id == 0x050F) {
-            uint16_t raw = *(uint16_t *)val;
-            float va = (float)raw * p_mul / p_div;
-            ESP_LOGI(TAG, "[0x%04X EP%d] Apparent Power: %.1f VA", src_addr, src_ep, va);
-            esp_app_rainmaker_update_apparent_power(src_addr, src_ep, va);
         } else if (attr_id == 0x0510) {
             int8_t raw = *(int8_t *)val;
             float pf = (float)raw / 100.0f;
@@ -648,7 +638,21 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
 
     esp_zb_zcl_read_attr_resp_variable_t *var = message->variables;
     while (var) {
-        if (!var->attribute.data.value) { var = var->next; continue; }
+        if (!var->attribute.data.value) {
+            /* Attribute present in the response but with no data attached --
+             * this is what a per-attribute failure status (e.g.
+             * UNSUPPORTED_ATTRIBUTE) looks like: the device didn't error
+             * out the whole response, it just couldn't/wouldn't answer
+             * for this one attribute id. Everything downstream silently
+             * skips these, so surface it here for the cluster where this
+             * has actually bitten us (0x0B04 -- e.g. ReactivePower simply
+             * never showing up in the log at all). */
+            if (cluster == 0x0B04) {
+                ESP_LOGW(TAG, "[0x%04X EP%d] Electrical Measurement attr 0x%04X: no data attached -- device did not answer this attribute (likely UNSUPPORTED_ATTRIBUTE)",
+                         src_addr, src_ep, var->attribute.id);
+            }
+            var = var->next; continue;
+        }
 
         /* On/Off state read-back (cluster 0x0006, attr 0x0000) */
         if (cluster == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF &&
@@ -707,10 +711,16 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
             /* Measurement attributes — apply stored scaling */
             else if (var->attribute.data.value) {
                 uint16_t v_mul, v_div, i_mul, i_div, p_mul, p_div;
-                if (!esp_app_rainmaker_get_elec_scaling(src_addr, src_ep,
-                        &v_mul, &v_div, &i_mul, &i_div, &p_mul, &p_div)) {
+                bool scaling_found = esp_app_rainmaker_get_elec_scaling(src_addr, src_ep,
+                        &v_mul, &v_div, &i_mul, &i_div, &p_mul, &p_div);
+                if (!scaling_found) {
                     /* defaults if device not found */
                     v_mul=1; v_div=1; i_mul=1; i_div=1000; p_mul=1; p_div=1;
+                    ESP_LOGW(TAG, "[0x%04X EP%d] get_elec_scaling: no device node found -- using hardcoded defaults (v_div=1)",
+                             src_addr, src_ep);
+                } else {
+                    ESP_LOGI(TAG, "[0x%04X EP%d] Using scaling v=%u/%u i=%u/%u p=%u/%u",
+                             src_addr, src_ep, v_mul, v_div, i_mul, i_div, p_mul, p_div);
                 }
                 if (var->attribute.id == 0x050B) {
                     int16_t raw = *(int16_t *)var->attribute.data.value;
@@ -727,19 +737,6 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
                     float volts = (float)raw * v_mul / v_div;
                     ESP_LOGI(TAG, "[0x%04X EP%d] Voltage (poll): %.1f V", src_addr, src_ep, volts);
                     esp_app_rainmaker_update_voltage(src_addr, src_ep, volts);
-                } else if (var->attribute.id == 0x050E) {
-                    /* ReactivePower — uses the same Power multiplier/divisor
-                     * pair per ZCL spec (no separate reactive scale attrs). */
-                    int16_t raw = *(int16_t *)var->attribute.data.value;
-                    float var_q = (float)raw * p_mul / p_div;
-                    ESP_LOGI(TAG, "[0x%04X EP%d] Reactive Power (poll): %.1f VAr", src_addr, src_ep, var_q);
-                    esp_app_rainmaker_update_reactive_power(src_addr, src_ep, var_q);
-                } else if (var->attribute.id == 0x050F) {
-                    /* ApparentPower — also scaled by the Power multiplier/divisor. */
-                    uint16_t raw = *(uint16_t *)var->attribute.data.value;
-                    float va = (float)raw * p_mul / p_div;
-                    ESP_LOGI(TAG, "[0x%04X EP%d] Apparent Power (poll): %.1f VA", src_addr, src_ep, va);
-                    esp_app_rainmaker_update_apparent_power(src_addr, src_ep, va);
                 } else if (var->attribute.id == 0x0510) {
                     /* PowerFactor — ZCL spec: int8, range -100..100 = -1.00..1.00,
                      * NOT scaled by the multiplier/divisor pair. */

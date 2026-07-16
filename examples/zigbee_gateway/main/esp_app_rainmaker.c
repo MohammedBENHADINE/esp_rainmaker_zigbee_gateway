@@ -70,8 +70,6 @@
 #define PARAM_ENERGY         "Energy (kWh)"
 #define PARAM_ENERGY_RESET   "Reset Energy"
 #define PARAM_ENERGY_RECEIVED "Energy Received (kWh)"
-#define PARAM_APPARENT_POWER "Apparent Power"
-#define PARAM_REACTIVE_POWER "Reactive Power"
 #define PARAM_POWER_FACTOR   "Power Factor"
 #define PARAM_BOARD_TEMP     "Board Temp (C)"
 
@@ -620,11 +618,37 @@ static esp_err_t write_cb(const esp_rmaker_device_t *device,
  * Add end device — creates the right RainMaker device per type
  * --------------------------------------------------------------------- */
 
+/* Defined further down in this file; forward-declared here since
+ * esp_app_rainmaker_add_end_device() (right below) needs it, and this is
+ * the earliest point in the file anything needs it. */
+static esp_rainmaker_gateway_joining_device_list_t *find_device(uint16_t short_address, uint8_t endpoint);
+static esp_rainmaker_gateway_joining_device_list_t *find_device_by_ieee(const uint8_t *ieee_addr, uint8_t endpoint);
+
 static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                                                     uint16_t short_address,
                                                     uint8_t  endpoint,
                                                     bool     storage)
 {
+    /* This is the one place that actually creates a device node -- both
+     * the live-join path (via esp_app_rainmaker_add_joining_device(),
+     * which already deduped before calling here) AND resume_device()
+     * (which calls straight in here, with NO dedup of its own) end up
+     * here. Without this check, a device resuming from NVS at boot and
+     * that same physical device sending a fresh announce shortly after
+     * (routine right after a coordinator restart) could each create their
+     * own separate node for the same (short_addr, endpoint) -- two node
+     * entries, one still holding default electrical scaling and one
+     * holding the real values, with polling and scale-factor updates
+     * potentially landing on different entries depending on find_device()
+     * timing. That's a coherent explanation for scaling staying wrong
+     * (e.g. Voltage read 10x too high) indefinitely instead of
+     * self-correcting on the next poll cycle. */
+    if (find_device(short_address, endpoint)) {
+        ESP_LOGI(TAG, "Device 0x%04X EP%d already has a node -- not creating a duplicate",
+                 short_address, endpoint);
+        return ESP_OK;
+    }
+
     char device_name[50];
     uint32_t *priv = malloc(sizeof(uint32_t));
     if (!priv) return ESP_ERR_NO_MEM;
@@ -723,16 +747,6 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
                 "Active Power", NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
             esp_rmaker_param_add_ui_type(pp, ESP_RMAKER_UI_TEXT);
             esp_rmaker_device_add_param(device, pp);
-
-            esp_rmaker_param_t *papp = esp_rmaker_param_create(
-                PARAM_APPARENT_POWER, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
-            esp_rmaker_param_add_ui_type(papp, ESP_RMAKER_UI_TEXT);
-            esp_rmaker_device_add_param(device, papp);
-
-            esp_rmaker_param_t *pre = esp_rmaker_param_create(
-                PARAM_REACTIVE_POWER, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
-            esp_rmaker_param_add_ui_type(pre, ESP_RMAKER_UI_TEXT);
-            esp_rmaker_device_add_param(device, pre);
 
             esp_rmaker_param_t *ppf = esp_rmaker_param_create(
                 PARAM_POWER_FACTOR, NULL, esp_rmaker_float(0.0f), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
@@ -865,8 +879,11 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
 
     if (!device) { free(priv); return ESP_ERR_NO_MEM; }
 
-    /* Battery % — only for battery-powered devices, not mains-powered plugs/lights */
-    if (device_type != ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID) {
+    /* Battery % — only for battery-powered devices. Both smart plugs and
+     * energy meters are mains-powered (the meter has no battery either,
+     * it just also lacks a relay) so both are excluded here. */
+    if (device_type != ESP_ZB_HA_ON_OFF_LIGHT_DEVICE_ID &&
+        device_type != ZB_DEVICE_TYPE_ENERGY_METER) {
         esp_rmaker_param_t *bat = esp_rmaker_param_create(
             PARAM_BATTERY, NULL,
             esp_rmaker_int(0), PROP_FLAG_READ | PROP_FLAG_TIME_SERIES);
@@ -936,11 +953,6 @@ static esp_err_t esp_app_rainmaker_add_end_device(uint16_t device_type,
 /* -----------------------------------------------------------------------
  * Public: add joining device
  * --------------------------------------------------------------------- */
-
-/* Defined further down in this file; forward-declared here since
- * esp_app_rainmaker_add_joining_device() (right below) needs them. */
-static esp_rainmaker_gateway_joining_device_list_t *find_device(uint16_t short_address, uint8_t endpoint);
-static esp_rainmaker_gateway_joining_device_list_t *find_device_by_ieee(const uint8_t *ieee_addr, uint8_t endpoint);
 
 esp_err_t esp_app_rainmaker_add_joining_device(uint16_t device_type,
                                                 uint16_t short_address,
@@ -1300,12 +1312,21 @@ esp_err_t esp_app_rainmaker_flush_pending_writes(uint16_t short_address, uint8_t
 
 static esp_timer_handle_t     s_telemetry_flush_timer   = NULL;
 static esp_rmaker_param_t    *s_last_staged_param        = NULL;
-static esp_rmaker_param_val_t s_last_staged_val;
 
 static void telemetry_flush_timer_cb(void *arg)
 {
     if (s_last_staged_param) {
-        esp_rmaker_param_update_and_report(s_last_staged_param, s_last_staged_val);
+        /* Re-read the param's OWN current value rather than replaying a
+         * cached esp_rmaker_param_val_t: for STRING-type params, a cached
+         * copy's .val.s would point at whatever stack buffer the caller
+         * used at stage time -- long gone by the time this debounced
+         * callback runs. esp_rmaker_param_get_val() returns a pointer to
+         * the param's own persistent (already strdup'd, for strings)
+         * storage, which is always safe to read here regardless of type. */
+        esp_rmaker_param_val_t *live_val = esp_rmaker_param_get_val(s_last_staged_param);
+        if (live_val) {
+            esp_rmaker_param_update_and_report(s_last_staged_param, *live_val);
+        }
         s_last_staged_param = NULL;
     }
 }
@@ -1332,7 +1353,6 @@ static void telemetry_stage_update(esp_rmaker_param_t *param, esp_rmaker_param_v
 
     esp_rmaker_param_update(param, val);
     s_last_staged_param = param;
-    s_last_staged_val   = val;
 
     if (!esp_timer_is_active(s_telemetry_flush_timer)) {
         esp_timer_start_once(s_telemetry_flush_timer, TELEMETRY_FLUSH_DELAY_US);
@@ -1441,26 +1461,6 @@ esp_err_t esp_app_rainmaker_update_meter_temp(uint16_t short_address, uint8_t en
     esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_BOARD_TEMP);
     if (!p) return ESP_ERR_NOT_FOUND;
     telemetry_stage_update(p, esp_rmaker_float(round1(celsius)));
-    return ESP_OK;
-}
-
-esp_err_t esp_app_rainmaker_update_apparent_power(uint16_t short_address, uint8_t endpoint, float va)
-{
-    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
-    if (!node) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_APPARENT_POWER);
-    if (!p) return ESP_ERR_NOT_FOUND;
-    telemetry_stage_update(p, esp_rmaker_float(round1(va)));
-    return ESP_OK;
-}
-
-esp_err_t esp_app_rainmaker_update_reactive_power(uint16_t short_address, uint8_t endpoint, float var_q)
-{
-    esp_rainmaker_gateway_joining_device_list_t *node = find_device(short_address, endpoint);
-    if (!node) return ESP_ERR_NOT_FOUND;
-    esp_rmaker_param_t *p = esp_rmaker_device_get_param_by_name(node->device, PARAM_REACTIVE_POWER);
-    if (!p) return ESP_ERR_NOT_FOUND;
-    telemetry_stage_update(p, esp_rmaker_float(round1(var_q)));
     return ESP_OK;
 }
 
@@ -1644,14 +1644,37 @@ static void meter_poll_timer_cb(void *arg)
 {
     plug_poll_ctx_t *ctx = (plug_poll_ctx_t *)arg;
 
-    static uint16_t elec_attrs[] = {0x0505, 0x0508, 0x050B, 0x050E, 0x050F, 0x0510};
+    /* AC scaling factors (Voltage/Current/Power multiplier+divisor).
+     * These used to be requested ONLY ONCE, at registration time. If that
+     * single fire-and-forget request's response was ever lost (packet
+     * loss, device still settling right after join -- both plausible
+     * right at boot), the node stayed stuck on default scaling (v_div=1,
+     * producing exactly a 10x-too-high voltage reading) for the rest of
+     * the session with no way to recover. Re-requesting every poll cycle
+     * makes this self-heal within one cycle if it ever happens. The
+     * device's real scaling never changes, so this is a harmless resend,
+     * not wasted traffic in any meaningful sense. */
+    static uint16_t scale_attrs[] = {0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605};
+    esp_zb_zcl_read_attr_cmd_t scale_req = {0};
+    scale_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
+    scale_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
+    scale_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
+    scale_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    scale_req.clusterID    = 0x0B04;
+    scale_req.attr_number  = 6;
+    scale_req.attr_field   = scale_attrs;
+    esp_zb_lock_acquire(portMAX_DELAY);
+    esp_zb_zcl_read_attr_cmd_req(&scale_req);
+    esp_zb_lock_release();
+
+    static uint16_t elec_attrs[] = {0x0505, 0x0508, 0x050B, 0x0510};
     esp_zb_zcl_read_attr_cmd_t elec_req = {0};
     elec_req.zcl_basic_cmd.dst_addr_u.addr_short = ctx->short_addr;
     elec_req.zcl_basic_cmd.dst_endpoint          = ctx->endpoint;
     elec_req.zcl_basic_cmd.src_endpoint          = ESP_GW_ENDPOINT;
     elec_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
     elec_req.clusterID    = 0x0B04;  /* Electrical Measurement */
-    elec_req.attr_number  = 6;
+    elec_req.attr_number  = 4;
     elec_req.attr_field   = elec_attrs;
     esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_read_attr_cmd_req(&elec_req);

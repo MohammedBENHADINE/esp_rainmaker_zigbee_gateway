@@ -51,11 +51,9 @@ esp_err_t esp_app_rainmaker_update_power(uint16_t short_address, uint8_t endpoin
 esp_err_t esp_app_rainmaker_update_current(uint16_t short_address, uint8_t endpoint, float amps);
 esp_err_t esp_app_rainmaker_update_voltage(uint16_t short_address, uint8_t endpoint, float volts);
 
-/* Extra Electrical Measurement attributes — populated by devices that
- * expose them (our 2-channel meter does; most smart plugs don't bother,
- * the params just stay at their 0.0 default for those). */
-esp_err_t esp_app_rainmaker_update_apparent_power(uint16_t short_address, uint8_t endpoint, float va);
-esp_err_t esp_app_rainmaker_update_reactive_power(uint16_t short_address, uint8_t endpoint, float var_q);
+/* Extra Electrical Measurement attribute -- Power Factor is read from the
+ * BL0939's real phase measurement (or falls back to P/S) on devices that
+ * expose it; the param just stays at its 0.0 default for those that don't. */
 esp_err_t esp_app_rainmaker_update_power_factor(uint16_t short_address, uint8_t endpoint, float pf);
 
 /* Start periodic Electrical Measurement + Metering polling for a
